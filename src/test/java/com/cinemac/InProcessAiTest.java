@@ -1,8 +1,10 @@
 package com.cinemac;
 
 import com.cinemac.config.CineMacProperties;
+import com.cinemac.model.StudioSettings;
 import com.cinemac.service.AppLogService;
 import com.cinemac.service.RapidOcrService;
+import com.cinemac.service.VoiceoverService;
 import com.cinemac.service.WhisperInProcessService;
 import io.github.givimad.whisperjni.WhisperJNI;
 import org.junit.jupiter.api.Test;
@@ -94,5 +96,18 @@ class InProcessAiTest {
         String text = ocr.recognizeImage(png);
         assertNotNull(text);
         assertTrue(text.toUpperCase().contains("CINEMAC"), "Expected OCR text to contain CINEMAC, got: " + text);
+    }
+
+    @Test
+    void edgeNeuralTtsSynthesizesVietnameseAudio() throws Exception {
+        VoiceoverService tts = new VoiceoverService(new CineMacProperties(), new AppLogService());
+        StudioSettings settings = new StudioSettings();
+        settings.setVoiceEngine("edge_neural");
+        settings.setVoiceId("vi-VN-HoaiMyNeural");
+        settings.setVoiceSpeed(1.0);
+
+        byte[] audio = tts.synthesizePreview("Xin chào, đây là giọng đọc thử nghiệm.", settings);
+        assertNotNull(audio);
+        assertTrue(audio.length > 1000, "Expected MP3 audio bytes > 1000, got: " + audio.length);
     }
 }

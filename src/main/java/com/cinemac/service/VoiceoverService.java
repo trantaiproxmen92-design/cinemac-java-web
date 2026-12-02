@@ -14,9 +14,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.security.MessageDigest;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
 
@@ -28,12 +26,9 @@ import java.util.concurrent.*;
 @Service
 public class VoiceoverService {
 
-    private static final String TRUSTED_CLIENT_TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
-    private static final String SEC_MS_GEC_VERSION = "1-130.0.2849.68";
-    private static final long WIN_EPOCH_SEC = 11644473600L;
     private static final String EDGE_TTS_WSS_BASE =
             "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken="
-                    + TRUSTED_CLIENT_TOKEN;
+                    + EdgeTtsDrm.TRUSTED_CLIENT_TOKEN;
 
     private final CineMacProperties props;
     private final AppLogService appLog;
@@ -146,45 +141,55 @@ public class VoiceoverService {
         String safeText = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
 
         String wssUrl = EDGE_TTS_WSS_BASE
-                + "&Sec-MS-GEC=" + generateSecMsGec()
-                + "&Sec-MS-GEC-Version=" + SEC_MS_GEC_VERSION
+                + "&Sec-MS-GEC=" + EdgeTtsDrm.generateSecMsGecV2()
+                + "&Sec-MS-GEC-Version=" + EdgeTtsDrm.SEC_MS_GEC_VERSION
                 + "&ConnectionId=" + reqId;
 
         CompletableFuture<byte[]> done = new CompletableFuture<>();
         ByteArrayOutputStream audioOut = new ByteArrayOutputStream();
 
-        WebSocket ws = httpClient.newWebSocketBuilder()
-                .header("Origin", "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold")
-                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0")
-                .buildAsync(URI.create(wssUrl), new WebSocket.Listener() {
-                    @Override
-                    public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
-                        if (data.toString().contains("Path:turn.end")) {
-                            done.complete(audioOut.toByteArray());
-                        }
-                        return WebSocket.Listener.super.onText(webSocket, data, last);
-                    }
-
-                    @Override
-                    public CompletionStage<?> onBinary(WebSocket webSocket, ByteBuffer data, boolean last) {
-                        byte[] arr = new byte[data.remaining()];
-                        data.get(arr);
-                        // Edge TTS binary frame: 2-byte header length + header + MP3 payload
-                        if (arr.length > 2) {
-                            int headerLen = ((arr[0] & 0xFF) << 8) | (arr[1] & 0xFF);
-                            int offset = 2 + headerLen;
-                            if (offset < arr.length) {
-                                audioOut.write(arr, offset, arr.length - offset);
+        WebSocket ws;
+        try {
+            ws = httpClient.newWebSocketBuilder()
+                    .header("Pragma", "no-cache")
+                    .header("Cache-Control", "no-cache")
+                    .header("Origin", "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold")
+                    .header("User-Agent", EdgeTtsDrm.USER_AGENT)
+                    .header("Accept-Language", "en-US,en;q=0.9")
+                    .header("Cookie", "muid=" + EdgeTtsDrm.generateMuid() + ";")
+                    .buildAsync(URI.create(wssUrl), new WebSocket.Listener() {
+                        @Override
+                        public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
+                            if (data.toString().contains("Path:turn.end")) {
+                                done.complete(audioOut.toByteArray());
                             }
+                            return WebSocket.Listener.super.onText(webSocket, data, last);
                         }
-                        return WebSocket.Listener.super.onBinary(webSocket, data, last);
-                    }
 
-                    @Override
-                    public void onError(WebSocket webSocket, Throwable error) {
-                        done.completeExceptionally(error);
-                    }
-                }).get(10, TimeUnit.SECONDS);
+                        @Override
+                        public CompletionStage<?> onBinary(WebSocket webSocket, ByteBuffer data, boolean last) {
+                            byte[] arr = new byte[data.remaining()];
+                            data.get(arr);
+                            // Edge TTS binary frame: 2-byte header length + header + MP3 payload
+                            if (arr.length > 2) {
+                                int headerLen = ((arr[0] & 0xFF) << 8) | (arr[1] & 0xFF);
+                                int offset = 2 + headerLen;
+                                if (offset < arr.length) {
+                                    audioOut.write(arr, offset, arr.length - offset);
+                                }
+                            }
+                            return WebSocket.Listener.super.onBinary(webSocket, data, last);
+                        }
+
+                        @Override
+                        public void onError(WebSocket webSocket, Throwable error) {
+                            done.completeExceptionally(error);
+                        }
+                    }).get(10, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            appLog.error("TTS", "Lỗi kết nối WebSocket Edge Neural TTS", e);
+            throw e;
+        }
 
         String configMsg = "Content-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n"
                 + "{\"context\":{\"synthesis\":{\"audio\":{\"metadataoptions\":{\"sentenceBoundaryEnabled\":\"false\",\"wordBoundaryEnabled\":\"false\"},"
@@ -198,25 +203,7 @@ public class VoiceoverService {
 
         byte[] result = done.get(30, TimeUnit.SECONDS);
         ws.sendClose(WebSocket.NORMAL_CLOSURE, "ok");
+        appLog.info("TTS", "Edge Neural TTS tạo xong " + result.length + " bytes MP3 (" + voice + ")");
         return result;
-    }
-
-    /**
-     * Generates Microsoft Edge Read-Aloud anti-abuse token (Sec-MS-GEC) required to prevent HTTP 403.
-     */
-    public static String generateSecMsGec() throws Exception {
-        long unixSec = Instant.now().getEpochSecond();
-        long winSec = unixSec + WIN_EPOCH_SEC;
-        winSec -= winSec % 300L;
-        long ticks = winSec * 10_000_000L;
-        String payload = ticks + TRUSTED_CLIENT_TOKEN;
-
-        MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
-        byte[] digest = sha256.digest(payload.getBytes(StandardCharsets.US_ASCII));
-        StringBuilder hex = new StringBuilder(digest.length * 2);
-        for (byte b : digest) {
-            hex.append(String.format(Locale.ROOT, "%02X", b));
-        }
-        return hex.toString();
     }
 }
