@@ -209,13 +209,20 @@ public class CdpAiStudioService {
             HttpResponse<String> res = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
             JsonNode list = mapper.readTree(res.body());
             String detectedUrl = "";
+            StringBuilder tabsLog = new StringBuilder();
             for (JsonNode tab : list) {
                 if ("page".equals(tab.path("type").asText())) {
-                    detectedUrl = tab.path("url").asText("");
-                    if (detectedUrl.contains("aistudio.google.com") || detectedUrl.contains("accounts.google.com")) {
-                        break;
+                    String title = tab.path("title").asText("");
+                    String url = tab.path("url").asText("");
+                    if (!tabsLog.isEmpty()) tabsLog.append(" | ");
+                    tabsLog.append("\"").append(title).append("\" (").append(url).append(")");
+                    if (detectedUrl.isEmpty() || url.contains("aistudio.google.com") || url.contains("accounts.google.com")) {
+                        detectedUrl = url;
                     }
                 }
+            }
+            if (!tabsLog.isEmpty()) {
+                appLog.info("CDP", "[Acc #" + accountId + "] Các tab đang mở (port " + acc.getDebugPort() + "): " + tabsLog);
             }
             if (detectedUrl.contains("accounts.google.com")) {
                 acc.setStatus("Chưa đăng nhập Gmail (vui lòng bấm Mở Cửa Sổ Login)");
@@ -332,15 +339,24 @@ public class CdpAiStudioService {
             openLoginBrowser(accountId, true);
         }
 
+        long startMs = System.currentTimeMillis();
+        int promptLines = prompt.split("\\R").length;
+        appLog.info("CDP", String.format(Locale.ROOT,
+                "[Acc #%s] Bắt đầu phiên dịch AI Studio chạy ngầm (port %d, %d ký tự, %d dòng)",
+                accountId, acc.getDebugPort(), prompt.length(), promptLines));
+
         String wsUrl = createOrGetAiStudioTabWsUrl(acc.getDebugPort());
-        appLog.info("CDP", "Kết nối WebSocket CDP Tài khoản #" + accountId + ": " + wsUrl);
+        appLog.info("CDP", "[Acc #" + accountId + "] Đã kết nối WebSocket CDP: " + wsUrl);
 
         try (CdpSession cdp = new CdpSession(httpClient, mapper, wsUrl)) {
-            appLog.info("CDP", "[#" + accountId + "] Mở trang " + props.getAistudioUrl());
+            appLog.info("CDP", "[Acc #" + accountId + "] Đang điều hướng tới " + props.getAistudioUrl());
             cdp.call("Page.navigate", Map.of("url", props.getAistudioUrl()));
             Thread.sleep(3000);
 
             String currentUrl = cdp.evalString("window.location.href");
+            String pageTitle = cdp.evalString("document.title");
+            appLog.info("CDP", String.format(Locale.ROOT,
+                    "[Acc #%s] Đang ở trang: title=\"%s\" | url=%s", accountId, pageTitle, currentUrl));
             if (currentUrl.contains("accounts.google.com")) {
                 acc.setStatus("Chưa đăng nhập Gmail (vui lòng bấm Mở Cửa Sổ Login)");
                 saveAccounts();
@@ -353,8 +369,7 @@ public class CdpAiStudioService {
                     return el ? true : false;
                 })()
                 """;
-            appLog.info("CDP", "[#" + accountId + "] Đang chờ ô nhập prompt trên AI Studio...");
-            waitForJsTrue(cdp, waitInputJs, 25);
+            waitForJsTrue(cdp, accountId, waitInputJs, 25);
 
             String escapedPrompt = mapper.writeValueAsString(prompt);
             String injectJs = """
@@ -380,7 +395,10 @@ public class CdpAiStudioService {
                 """.formatted(escapedPrompt);
 
             String injectRes = cdp.evalString(injectJs);
-            appLog.info("CDP", "[#" + accountId + "] Bơm prompt: " + injectRes + " (" + prompt.length() + " ký tự)");
+            String promptPreview = previewLine(prompt, 80);
+            appLog.info("CDP", String.format(Locale.ROOT,
+                    "[Acc #%s] Đã bơm prompt (%s | %d ký tự): \"%s\"",
+                    accountId, injectRes, prompt.length(), promptPreview));
             if ("NO_INPUT".equals(injectRes)) {
                 throw new IllegalStateException("Không tìm thấy ô nhập prompt trên AI Studio (có thể chưa đăng nhập Gmail).");
             }
@@ -394,24 +412,32 @@ public class CdpAiStudioService {
                 })()
                 """;
             String clickRes = cdp.evalString(clickRunJs);
-            appLog.info("CDP", "[#" + accountId + "] Kích hoạt Run: " + clickRes);
-            if (!"CLICKED".equals(clickRes)) {
+            if ("CLICKED".equals(clickRes)) {
+                appLog.info("CDP", "[Acc #" + accountId + "] Đã bấm nút Run, chờ AI Studio sinh câu trả lời...");
+            } else {
+                appLog.info("CDP", "[Acc #" + accountId + "] Không thấy nút Run (" + clickRes + "), gửi phím tắt Ctrl+Enter...");
                 cdp.call("Input.dispatchKeyEvent", Map.of(
                         "type", "keyDown", "modifiers", 2, "windowsVirtualKeyCode", 13, "key", "Enter"));
                 cdp.call("Input.dispatchKeyEvent", Map.of(
                         "type", "keyUp", "modifiers", 2, "windowsVirtualKeyCode", 13, "key", "Enter"));
             }
 
-            String reply = pollAiStudioResponse(cdp, accountId, timeoutSec);
-            appLog.info("CDP", "[#" + accountId + "] Đã nhận kết quả dịch (" + reply.length() + " ký tự).");
+            String reply = pollAiStudioResponse(cdp, accountId, startMs, timeoutSec);
+            double totalSec = (System.currentTimeMillis() - startMs) / 1000.0;
+            int replyLines = reply.isEmpty() ? 0 : reply.split("\\R").length;
+            appLog.info("CDP", String.format(Locale.ROOT,
+                    "[Acc #%s] Hoàn tất bản dịch sau %.1fs (%d ký tự, %d dòng) | mẫu dòng đầu: \"%s\"",
+                    accountId, totalSec, reply.length(), replyLines, previewLine(reply, 80)));
             return reply;
         }
     }
 
-    private String pollAiStudioResponse(CdpSession cdp, String accountId, int timeoutSec) throws Exception {
+    private String pollAiStudioResponse(CdpSession cdp, String accountId, long sessionStartMs, int timeoutSec) throws Exception {
         long deadline = System.currentTimeMillis() + timeoutSec * 1000L;
         String lastText = "";
+        int lastLoggedLen = 0;
         int stableTicks = 0;
+        int tick = 0;
 
         String extractJs = """
             (() => {
@@ -427,11 +453,23 @@ public class CdpAiStudioService {
 
         while (System.currentTimeMillis() < deadline) {
             Thread.sleep(1200);
+            tick++;
             String raw = cdp.evalString(extractJs);
             if (raw == null || raw.isBlank()) continue;
             JsonNode node = mapper.readTree(raw);
             boolean generating = node.path("generating").asBoolean(false);
             String text = node.path("text").asText("");
+
+            if (tick % 2 == 0 || (text.length() - lastLoggedLen >= 80)) {
+                double elapsedSec = (System.currentTimeMillis() - sessionStartMs) / 1000.0;
+                int lines = text.isEmpty() ? 0 : text.split("\\R").length;
+                String statusStr = generating ? "đang sinh" : "chờ ổn định";
+                String latestLine = lastLinePreview(text, 80);
+                appLog.info("CDP", String.format(Locale.ROOT,
+                        "[Acc #%s] AI Studio đang trả kết quả... (%.1fs | %d ký tự, %d dòng | trạng thái: %s) | dòng mới nhất: \"%s\"",
+                        accountId, elapsedSec, text.length(), lines, statusStr, latestLine));
+                lastLoggedLen = text.length();
+            }
 
             if (!text.isEmpty() && text.equals(lastText) && !generating) {
                 stableTicks++;
@@ -444,21 +482,53 @@ public class CdpAiStudioService {
             }
         }
         if (!lastText.isEmpty()) {
-            appLog.warn("CDP", "[#" + accountId + "] Hết timeout nhưng đã thu được văn bản tạm thời.");
+            appLog.warn("CDP", "[Acc #" + accountId + "] Hết timeout nhưng đã thu được văn bản tạm thời (" + lastText.length() + " ký tự).");
             return lastText;
         }
         throw new TimeoutException("AI Studio Web phản hồi quá thời gian (" + timeoutSec + "s).");
     }
 
-    private void waitForJsTrue(CdpSession cdp, String js, int maxSeconds) throws Exception {
-        long deadline = System.currentTimeMillis() + maxSeconds * 1000L;
+    private void waitForJsTrue(CdpSession cdp, String accountId, String js, int maxSeconds) throws Exception {
+        long startMs = System.currentTimeMillis();
+        long deadline = startMs + maxSeconds * 1000L;
+        long nextLogMs = startMs;
         while (System.currentTimeMillis() < deadline) {
             if (Boolean.TRUE.equals(cdp.evalBoolean(js))) {
+                double sec = (System.currentTimeMillis() - startMs) / 1000.0;
+                appLog.info("CDP", String.format(Locale.ROOT, "[Acc #%s] Đã thấy ô nhập prompt sau %.1fs", accountId, sec));
                 return;
+            }
+            long now = System.currentTimeMillis();
+            if (now >= nextLogMs) {
+                double sec = (now - startMs) / 1000.0;
+                String title = cdp.evalString("document.title");
+                String url = cdp.evalString("window.location.href");
+                appLog.info("CDP", String.format(Locale.ROOT,
+                        "[Acc #%s] Đang chờ ô nhập prompt... (%.1fs | title=\"%s\" | url=%s)",
+                        accountId, sec, title, url));
+                nextLogMs = now + 4000L;
             }
             Thread.sleep(700);
         }
         throw new TimeoutException("Hết thời gian chờ phần tử trên AI Studio Web.");
+    }
+
+    private static String previewLine(String text, int maxLen) {
+        if (text == null || text.isBlank()) return "";
+        String first = text.split("\\R", 2)[0].trim();
+        return first.length() <= maxLen ? first : first.substring(0, maxLen) + "...";
+    }
+
+    private static String lastLinePreview(String text, int maxLen) {
+        if (text == null || text.isBlank()) return "";
+        String[] lines = text.split("\\R");
+        for (int i = lines.length - 1; i >= 0; i--) {
+            String t = lines[i].trim();
+            if (!t.isEmpty()) {
+                return t.length() <= maxLen ? t : t.substring(0, maxLen) + "...";
+            }
+        }
+        return "";
     }
 
     private boolean isPortAlive(int port) {

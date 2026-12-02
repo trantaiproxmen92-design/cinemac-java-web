@@ -1,0 +1,22 @@
+{
+  "1" : {
+    "id" : "1",
+    "label" : "Tài khoản Gmail #1",
+    "email" : "Chưa đăng nhập",
+    "debugPort" : 9222,
+    "enabledAiStudio" : true,
+    "tabCount" : 2,
+    "linkPrompt" : "https://aistudio.google.com/prompts/new_chat",
+    "status" : "Đang mở cửa sổ đăng nhập Gmail — hãy đăng nhập rồi bấm Xác Nhận"
+  },
+  "2" : {
+    "id" : "2",
+    "label" : "Tài khoản Gmail #2",
+    "email" : "Chưa đăng nhập",
+    "debugPort" : 9223,
+    "enabledAiStudio" : true,
+    "tabCount" : 2,
+    "linkPrompt" : "https://aistudio.google.com/prompts/new_chat",
+    "status" : "Đã tắt trình duyệt"
+  }
+}

@@ -4,8 +4,19 @@ target/
 *.war
 *.ear
 
-# Runtime data, browser profiles/cookies, downloaded AI models, media files
-du_lieu/
+# Runtime data inside du_lieu/ (exclude 576MB Gmail cookies & 465MB Whisper model > GitHub 100MB limit)
+du_lieu/chrome_ai/*
+!du_lieu/chrome_ai/.gitkeep
+du_lieu/models/*
+!du_lieu/models/.gitkeep
+du_lieu/bo_dem/*
+!du_lieu/bo_dem/.gitkeep
+du_lieu/phim/*
+!du_lieu/phim/.gitkeep
+du_lieu/tam/*
+!du_lieu/tam/.gitkeep
+du_lieu/xuat/*
+!du_lieu/xuat/.gitkeep
 *.bin
 *.onnx
 *.mp4

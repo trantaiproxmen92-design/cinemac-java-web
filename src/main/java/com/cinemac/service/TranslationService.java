@@ -110,9 +110,21 @@ public class TranslationService {
                 parsed.put(Integer.parseInt(m.group(1)), m.group(2).trim());
             }
         }
+        int matched = 0;
         for (SubtitleSegment seg : chunk) {
             String tr = parsed.get(seg.getIndex());
-            seg.setTranslated(tr != null ? tr : seg.getChu());
+            if (tr != null) {
+                matched++;
+                seg.setTranslated(tr);
+            } else {
+                seg.setTranslated(seg.getChu());
+            }
+        }
+        String logMsg = "Đã ghép " + matched + "/" + chunk.size() + " dòng dịch";
+        if (matched < chunk.size()) {
+            appLog.warn("Translate", logMsg + " (một số dòng giữ nguyên câu gốc)");
+        } else {
+            appLog.info("Translate", logMsg);
         }
     }
 
