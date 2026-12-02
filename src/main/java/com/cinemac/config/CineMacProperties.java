@@ -11,7 +11,7 @@ public class CineMacProperties {
     private String whisperModelDir = "./du_lieu/models";
     private String whisperModelBaseUrl = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
     private boolean whisperPreload = true;
-    private String whisperDefaultModel = "small";
+    private String whisperDefaultModel = "large-v3-turbo";
     private String piperCmd = "./du_lieu/piper_venv/Scripts/piper.exe";
     private String piperModelDir = "./du_lieu/giong_piper";
     private String aistudioUrl = "https://aistudio.google.com/prompts/new_chat";

@@ -23,10 +23,10 @@ public class StudioSettings {
     private boolean keepRoleTagInSrt = false;
 
     // Source & output video settings
-    private String subtitleMode = "auto"; // auto | whisper_jni | rapid_ocr | srt_only | srt_translated
-    private String whisperModel = "large-v3-turbo-q5_0"; // large-v3-turbo-q5_0 | large-v3-turbo | medium-q5_0 | medium | small | base | tiny
+    private String subtitleMode = "kep_v5"; // kep_v5 | auto | whisper_jni | rapid_ocr | srt_only | srt_translated
+    private String whisperModel = "large-v3-turbo"; // large-v3 | large-v3-turbo | large-v3-turbo-q5_0 | medium-q5_0 | medium | small | base | tiny
     private boolean vadEnabled = true;
-    private double ocrFps = 2.0;
+    private double ocrFps = 3.0;
     private String sourceLang = "zh";
     private String targetLang = "vi";
     private String hotTopic = "auto";

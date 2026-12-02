@@ -55,6 +55,7 @@ public class SubtitleService {
         if ("srt_only".equals(mode) || "srt_translated".equals(mode)) {
             throw new IllegalStateException("Chế độ " + mode + " yêu cầu đính kèm tệp .srt vào video trước khi chạy.");
         }
+        final boolean kepV5 = "kep_v5".equals(mode);
         String modelTag = "rapid_ocr".equals(mode)
                 ? "ocr"
                 : WhisperInProcessService.sanitizeModelName(settings.getWhisperModel());
@@ -81,7 +82,7 @@ public class SubtitleService {
             return ocrSegs;
         }
 
-        if ("auto".equals(mode)) {
+        if ("auto".equals(mode) || kepV5) {
             Path softSrt = tempDir.resolve("softsub.srt");
             if (hasStream(videoPath, "s")) {
                 log.accept("Phát hiện phụ đề mềm, đang tách bằng FFmpeg...");
@@ -111,11 +112,106 @@ public class SubtitleService {
                 "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", wavPath.toString()
         ));
 
-        List<SubtitleSegment> segs = whisperService.transcribe(wavPath, settings, log);
+        StudioSettings whisperSettings = settings;
+        if (kepV5) {
+            // Kép v5: Whisper chạy KHÔNG VAD (không bỏ sót câu nhỏ) rồi bù chữ cứng bằng RapidOCR
+            whisperSettings = mapper.convertValue(settings, StudioSettings.class);
+            whisperSettings.setVadEnabled(false);
+            String m = "Kép v5: Whisper No-VAD (" + WhisperInProcessService.sanitizeModelName(settings.getWhisperModel())
+                    + ") + Bù Chữ Cứng OCR";
+            log.accept(m);
+            appLog.info("Subtitle", m);
+        }
+
+        List<SubtitleSegment> segs = whisperService.transcribe(wavPath, whisperSettings, log);
+
+        if (kepV5) {
+            try {
+                log.accept("Kép v5: đang quét chữ cứng RapidOCR để bù câu Whisper nghe sót...");
+                List<SubtitleSegment> ocrSegs = rapidOcrService.extractHardsub(jobId, videoPath, settings, log);
+                int before = segs.size();
+                segs = mergeOcrIntoWhisper(segs, ocrSegs, settings.getSourceLang());
+                String m = "Kép v5: Whisper " + before + " câu + OCR bù thêm " + (segs.size() - before)
+                        + " câu → tổng " + segs.size() + " câu.";
+                log.accept(m);
+                appLog.info("Subtitle", m);
+            } catch (Exception e) {
+                appLog.warn("Subtitle", "Kép v5: bước bù OCR lỗi, giữ kết quả Whisper (" + e.getMessage() + ")");
+            }
+        }
+
         if (!segs.isEmpty()) {
             mapper.writeValue(cacheFile.toFile(), segs);
         }
         return segs;
+    }
+
+    public static List<SubtitleSegment> mergeOcrIntoWhisper(List<SubtitleSegment> whisper, List<SubtitleSegment> ocr) {
+        return mergeOcrIntoWhisper(whisper, ocr, null);
+    }
+
+    /**
+     * Gộp kết quả OCR chữ cứng vào danh sách Whisper: chỉ chèn thêm các câu OCR sạch mà Whisper
+     * không có (thời gian không trùng và nội dung không giống câu Whisper lân cận).
+     */
+    public static List<SubtitleSegment> mergeOcrIntoWhisper(List<SubtitleSegment> whisper,
+                                                            List<SubtitleSegment> ocr,
+                                                            String sourceLang) {
+        List<SubtitleSegment> base = new ArrayList<>(whisper != null ? whisper : List.of());
+        if (ocr == null || ocr.isEmpty()) return base;
+        boolean cjkMode = "zh".equalsIgnoreCase(sourceLang) || "ja".equalsIgnoreCase(sourceLang);
+        List<SubtitleSegment> result = new ArrayList<>(base);
+        for (SubtitleSegment o : ocr) {
+            if (o == null || o.getChu() == null) continue;
+            String raw = o.getChu().trim();
+            String on = normalizeForCompare(raw);
+            double dur = o.getKt() - o.getBd();
+            if (on.length() < 2 || dur < 0.55) continue;
+            if (cjkMode && countCjkChars(raw) < 2) continue;
+
+            double overlap = 0;
+            boolean similar = false;
+            for (SubtitleSegment w : base) {
+                overlap += Math.max(0, Math.min(w.getKt(), o.getKt()) - Math.max(w.getBd(), o.getBd()));
+                if (!similar && Math.abs(w.getBd() - o.getBd()) <= 3.0) {
+                    String wn = normalizeForCompare(w.getChu());
+                    if (!wn.isEmpty() && (wn.contains(on) || on.contains(wn))) similar = true;
+                }
+            }
+            if (similar || overlap / dur >= 0.4) continue;
+            result.add(new SubtitleSegment(0, o.getBd(), o.getKt(), raw));
+        }
+        result.sort(java.util.Comparator.comparingDouble(SubtitleSegment::getBd));
+        for (int i = 0; i < result.size(); i++) {
+            SubtitleSegment cur = result.get(i);
+            if (i + 1 < result.size()) {
+                SubtitleSegment next = result.get(i + 1);
+                if (cur.getKt() > next.getBd() && next.getBd() - cur.getBd() >= 0.3) {
+                    cur.setKt(next.getBd());
+                }
+            }
+            cur.setIndex(i + 1);
+        }
+        return result;
+    }
+
+    private static int countCjkChars(String s) {
+        if (s == null) return 0;
+        int n = 0;
+        for (int i = 0; i < s.length(); i++) {
+            if (Character.UnicodeScript.of(s.charAt(i)) == Character.UnicodeScript.HAN) n++;
+        }
+        return n;
+    }
+
+    private static String normalizeForCompare(String s) {
+        if (s == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (Character.isLetterOrDigit(c)) sb.append(Character.toLowerCase(c));
+        }
+        return sb.toString();
     }
 
     public List<SubtitleSegment> parseSrt(String srtContent) {

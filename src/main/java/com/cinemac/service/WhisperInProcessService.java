@@ -46,13 +46,14 @@ public class WhisperInProcessService {
     private static final int MIN_SPLIT_SAMPLES = 12 * SAMPLE_RATE;
     private static final int MAX_CHUNK_SAMPLES = 26 * SAMPLE_RATE;
     private static final List<String> SUPPORTED_MODELS = List.of(
-            "large-v3-turbo-q5_0", "large-v3-turbo", "medium-q5_0", "medium", "small", "base", "tiny"
+            "large-v3-turbo-q5_0", "large-v3-turbo", "large-v3", "medium-q5_0", "medium", "small", "base", "tiny"
     );
     private static final List<String> HALLUCINATION_PHRASES = List.of(
             "请不吝点赞", "订阅", "转发", "打赏", "明镜与点点", "字幕由", "amara.org",
             "thank you for watching", "thanks for watching", "subtitles by", "mbc 뉴스",
             "请订阅", "由amara", "字幕制作", "索兰娅", "字幕by", "黑派出现剧场",
-            "yoyo television", "television series exclusive"
+            "yoyo television", "television series exclusive",
+            "字幕志愿者", "李宗盛", "杨栋梁", "优优独播", "感谢收看", "感谢观看", "中文字幕", "《沙发》"
     );
 
     private final CineMacProperties props;
@@ -160,7 +161,7 @@ public class WhisperInProcessService {
                 }
             }
         }
-        return postProcessSegments(rawSegments, frameRms, adaptiveThold);
+        return postProcessSegments(rawSegments, frameRms, adaptiveThold, settings.getSourceLang());
     }
 
     public Map<String, Object> getModelStatus() {
@@ -410,14 +411,14 @@ public class WhisperInProcessService {
     public static List<SpeechChunk> detectSpeechChunks(float[] samples, double[] frameRms,
                                                          double threshold, boolean vadEnabled) {
         if (samples.length == 0) return List.of();
-        if (!vadEnabled) {
-            return splitAtQuietValleys(0, samples.length, frameRms);
-        }
+        double effectiveThold = vadEnabled ? threshold : Math.max(0.004, threshold * 0.45);
+        int padFrames = vadEnabled ? VAD_PAD_FRAMES : 10;
+        int bridgeFrames = vadEnabled ? VAD_BRIDGE_FRAMES : 24;
 
         int totalFrames = frameRms.length;
         boolean[] active = new boolean[totalFrames];
         for (int f = 0; f < totalFrames; f++) {
-            active[f] = frameRms[f] >= threshold;
+            active[f] = frameRms[f] >= effectiveThold;
         }
 
         // Drop isolated < 3 frame noise spikes
@@ -429,17 +430,17 @@ public class WhisperInProcessService {
             }
             int j = i;
             while (j < totalFrames && active[j]) j++;
-            if (j - i < 3) {
+            if (j - i < (vadEnabled ? 3 : 2)) {
                 for (int k = i; k < j; k++) active[k] = false;
             }
             i = j;
         }
 
-        // Bridge short silent pauses (<= VAD_BRIDGE_FRAMES)
+        // Bridge short silent pauses
         int lastActive = -1;
         for (int f = 0; f < totalFrames; f++) {
             if (active[f]) {
-                if (lastActive >= 0 && f - lastActive - 1 <= VAD_BRIDGE_FRAMES) {
+                if (lastActive >= 0 && f - lastActive - 1 <= bridgeFrames) {
                     for (int k = lastActive + 1; k < f; k++) active[k] = true;
                 }
                 lastActive = f;
@@ -450,8 +451,8 @@ public class WhisperInProcessService {
         boolean[] padded = new boolean[totalFrames];
         for (int f = 0; f < totalFrames; f++) {
             if (active[f]) {
-                int from = Math.max(0, f - VAD_PAD_FRAMES);
-                int to = Math.min(totalFrames - 1, f + VAD_PAD_FRAMES);
+                int from = Math.max(0, f - padFrames);
+                int to = Math.min(totalFrames - 1, f + padFrames);
                 for (int k = from; k <= to; k++) padded[k] = true;
             }
         }
@@ -471,7 +472,7 @@ public class WhisperInProcessService {
             int endSample = Math.min(samples.length, endFrame * VAD_FRAME_SAMPLES);
             result.addAll(splitAtQuietValleys(startSample, endSample, frameRms));
         }
-        return result;
+        return result.isEmpty() ? splitAtQuietValleys(0, samples.length, frameRms) : result;
     }
 
     private static List<SpeechChunk> splitAtQuietValleys(int startSample, int endSample, double[] frameRms) {
@@ -525,14 +526,22 @@ public class WhisperInProcessService {
     public static List<SubtitleSegment> postProcessSegments(List<SubtitleSegment> raw,
                                                             double[] frameRms,
                                                             double adaptiveThold) {
+        return postProcessSegments(raw, frameRms, adaptiveThold, null);
+    }
+
+    public static List<SubtitleSegment> postProcessSegments(List<SubtitleSegment> raw,
+                                                            double[] frameRms,
+                                                            double adaptiveThold,
+                                                            String sourceLang) {
         if (raw == null || raw.isEmpty()) return List.of();
         List<SubtitleSegment> out = new ArrayList<>();
         String prevNorm = "";
+        String lang = sourceLang != null ? sourceLang.toLowerCase(Locale.ROOT).trim() : "";
 
         for (SubtitleSegment seg : raw) {
             if (seg == null || seg.getChu() == null) continue;
             String text = seg.getChu().trim();
-            if (text.isEmpty() || isHallucination(text)) continue;
+            if (text.isEmpty() || isHallucination(text) || matchesWrongScriptHallucination(text, lang)) continue;
 
             String norm = text.replaceAll("[\\s\\p{Punct}，。！？、；：]+", "").toLowerCase(Locale.ROOT);
             if (!norm.isEmpty() && norm.equals(prevNorm)) continue;
@@ -564,6 +573,19 @@ public class WhisperInProcessService {
         String lower = text.toLowerCase(Locale.ROOT).trim();
         for (String phrase : HALLUCINATION_PHRASES) {
             if (lower.contains(phrase)) return true;
+        }
+        return false;
+    }
+
+    private static boolean matchesWrongScriptHallucination(String text, String lang) {
+        if ("zh".equals(lang) || "ja".equals(lang)) {
+            return !containsCjk(text);
+        }
+        if ("ko".equals(lang)) {
+            for (int i = 0; i < text.length(); i++) {
+                if (Character.UnicodeScript.of(text.charAt(i)) == Character.UnicodeScript.HANGUL) return false;
+            }
+            return true;
         }
         return false;
     }
@@ -740,9 +762,9 @@ public class WhisperInProcessService {
     }
 
     public static String sanitizeModelName(String model) {
-        if (model == null) return "large-v3-turbo-q5_0";
+        if (model == null) return "large-v3-turbo";
         String m = model.toLowerCase(Locale.ROOT).trim();
-        return SUPPORTED_MODELS.contains(m) ? m : "large-v3-turbo-q5_0";
+        return SUPPORTED_MODELS.contains(m) ? m : "large-v3-turbo";
     }
 
     @PreDestroy

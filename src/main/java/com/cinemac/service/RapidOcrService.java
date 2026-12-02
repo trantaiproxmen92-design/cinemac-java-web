@@ -40,9 +40,12 @@ public class RapidOcrService {
         Files.createDirectories(framesDir);
 
         int x = settings.getBlurW() > 0 ? Math.max(0, Math.min(99, settings.getBlurX())) : 8;
-        int y = settings.getBlurH() > 0 ? Math.max(0, Math.min(99, settings.getBlurY())) : 80;
+        int rawY = settings.getBlurH() > 0 ? Math.max(0, Math.min(99, settings.getBlurY())) : 78;
         int w = settings.getBlurW() > 0 ? Math.max(1, Math.min(100 - x, settings.getBlurW())) : Math.min(84, 100 - x);
-        int h = settings.getBlurH() > 0 ? Math.max(1, Math.min(100 - y, settings.getBlurH())) : Math.min(16, 100 - y);
+        int rawH = settings.getBlurH() > 0 ? Math.max(1, Math.min(100 - rawY, settings.getBlurH())) : Math.min(18, 100 - rawY);
+        // Ensure thin blur bars (e.g. 5%) get padded slightly so OCR captures tall or 2-line hardsubs cleanly
+        int h = Math.max(rawH, Math.min(100, 12));
+        int y = (h > rawH) ? Math.max(0, Math.min(100 - h, rawY - (h - rawH) / 2)) : rawY;
 
         String vf = String.format(Locale.ROOT,
                 "fps=%.2f,crop=iw*%d/100:ih*%d/100:iw*%d/100:ih*%d/100", fps, w, h, x, y);

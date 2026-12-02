@@ -15,7 +15,7 @@ cinemac:
   whisper-model-dir: ./du_lieu/models
   whisper-model-base-url: https://huggingface.co/ggerganov/whisper.cpp/resolve/main
   whisper-preload: true
-  whisper-default-model: large-v3-turbo-q5_0
+  whisper-default-model: large-v3-turbo
   piper-cmd: ./du_lieu/piper_venv/Scripts/piper.exe
   piper-model-dir: ./du_lieu/giong_piper
   aistudio-url: https://aistudio.google.com/prompts/new_chat

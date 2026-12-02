@@ -8,9 +8,9 @@
 
 | Thành phần | Công nghệ & Nâng cấp chính | File nguồn |
 | :--- | :--- | :--- |
-| **Tách sub giọng nói (In-Process Whisper JNI)** | `whisper-jni 1.7.1` (`whisper.cpp` nhúng DLL trong JAR), mặc định **`large-v3-turbo-q5_0`** nạp sẵn RAM; lọc dải giọng nói FFmpeg (`highpass=f=85,lowpass=f=7600,afftdn`), **Adaptive VAD**, chia đoạn theo thung lũng im lặng (không cắt cứng 30s), lọc ảo giác Whisper | [`WhisperInProcessService.java`](src/main/java/com/cinemac/service/WhisperInProcessService.java) |
-| **Quét chữ cứng Hardsub (In-Process OCR)** | `rapidocr 0.0.7` (`ONNX_PPOCR_V4`) trích xuất & khử trùng theo độ tương đồng văn bản | [`RapidOcrService.java`](src/main/java/com/cinemac/service/RapidOcrService.java) |
-| **Điều phối tách sub & Cache thông minh** | 3 chế độ (`auto` / `whisper_jni` / `rapid_ocr`), nạp/xuất `.srt`, nút **Tách Lại Sub Chuẩn**, lưu đệm JSON theo model (`_v2`) tại `du_lieu/bo_dem/` | [`SubtitleService.java`](src/main/java/com/cinemac/service/SubtitleService.java) |
+| **Tách sub giọng nói (In-Process Whisper JNI)** | `whisper-jni 1.7.1` (`whisper.cpp` nhúng DLL trong JAR), mặc định **`large-v3-turbo`** (~1.6 GB) nạp sẵn RAM, hỗ trợ thêm **`large-v3`** (~3.1 GB, tự tải lần đầu); lọc dải giọng nói FFmpeg (`highpass=f=85,lowpass=f=7600,afftdn`), VAD thích nghi / No-VAD dịu nhẹ, chia đoạn theo thung lũng im lặng, lọc ảo giác & sai hệ chữ gốc | [`WhisperInProcessService.java`](src/main/java/com/cinemac/service/WhisperInProcessService.java) |
+| **Quét chữ cứng Hardsub (In-Process OCR)** | `rapidocr 0.0.7` (`ONNX_PPOCR_V4`) mặc định 3 FPS, tự bù đệm vùng crop khi khung che mảnh, khử trùng theo độ tương đồng văn bản | [`RapidOcrService.java`](src/main/java/com/cinemac/service/RapidOcrService.java) |
+| **Điều phối tách sub & Kép v5** | Mặc định **`kep_v5` (Tự động Kép v5: `.SRT` → Softsub → Whisper No-VAD + Bù Chữ Cứng OCR)** cùng các chế độ `auto` / `whisper_jni` / `rapid_ocr`, nút **Tách Lại Sub Chuẩn**, lưu đệm JSON theo model (`_v2`) tại `du_lieu/bo_dem/` | [`SubtitleService.java`](src/main/java/com/cinemac/service/SubtitleService.java) |
 | **AI Studio Web CDP (Dịch miễn phí)** | Mở Edge profile riêng (`du_lieu/chrome_ai/acc_X`), điều khiển qua **CDP WebSocket + `Runtime.evaluate`**, xoay vòng đa tài khoản Gmail, hỗ trợ chạy ngầm `--headless=new` & log từng bước live | [`CdpAiStudioService.java`](src/main/java/com/cinemac/service/CdpAiStudioService.java) |
 | **Biên dịch Master v3.0 & Kiểm duyệt** | **12 preset chủ đề nóng** + tự nhận diện theo tên phim, **Glossary Lock**, uyển ngữ an toàn bật kiếm tiền YouTube, giao thức JSON `{"id","dur","max_syl","text"}` kèm 5 câu ngữ cảnh trượt, parser 3 tầng + **Quét bù câu sót**, hỗ trợ gắn thẻ vai `[NV: Tên \| Nam/Nữ]` & **Gemini REST API** xoay vòng nhiều key | [`TranslationService.java`](src/main/java/com/cinemac/service/TranslationService.java) |
 | **Lồng tiếng AI 3 Engine & Đa nhân vật** | 1) **Edge Neural TTS** (WebSocket Java thuần + DRM `Sec-MS-GEC` v2, bắn song song 3 đợt × 3 luồng, **tự dự phòng Google TTS** khi Bing reset); 2) **Google TTS** (`google_tts` HTTP MP3 siêu ổn định); 3) **Piper Local Offline** (`.onnx`, chỉnh tốc độ `--length_scale`). Hỗ trợ 4 chế độ phân vai, từ điển phát âm, cache clip SHA-256, `atempo` & `loudnorm` EBU R128 | [`VoiceoverService.java`](src/main/java/com/cinemac/service/VoiceoverService.java), [`EdgeTtsDrm.java`](src/main/java/com/cinemac/service/EdgeTtsDrm.java), [`VoiceCatalogService.java`](src/main/java/com/cinemac/service/VoiceCatalogService.java) |
@@ -25,10 +25,11 @@ Toàn bộ các model nhận diện giọng nói và lồng tiếng offline đã
 
 | Loại Model | Đường dẫn trong Repo | Dung lượng | Ghi chú |
 | :--- | :--- | :---: | :--- |
-| Whisper Turbo (Full) | [`du_lieu/models/ggml-large-v3-turbo.bin`](du_lieu/models/ggml-large-v3-turbo.bin) | ~1.6 GB | Độ chính xác cao nhất |
-| Whisper Turbo (Q5_0 — **Mặc định**) | [`du_lieu/models/ggml-large-v3-turbo-q5_0.bin`](du_lieu/models/ggml-large-v3-turbo-q5_0.bin) | ~574 MB | Nhanh, nhẹ RAM, chuẩn xác |
+| Whisper Turbo (Full — **Mặc định**) | [`du_lieu/models/ggml-large-v3-turbo.bin`](du_lieu/models/ggml-large-v3-turbo.bin) | ~1.6 GB | Chính xác cao, dùng mặc định |
+| Whisper Turbo (Q5_0 — Nhẹ RAM) | [`du_lieu/models/ggml-large-v3-turbo-q5_0.bin`](du_lieu/models/ggml-large-v3-turbo-q5_0.bin) | ~574 MB | Nhanh, tiết kiệm RAM |
 | Whisper Small | [`du_lieu/models/ggml-small.bin`](du_lieu/models/ggml-small.bin) | ~488 MB | Cân bằng tốc độ |
 | Whisper Tiny | [`du_lieu/models/ggml-tiny.bin`](du_lieu/models/ggml-tiny.bin) | ~78 MB | Siêu nhẹ (dùng test nhanh) |
+| Whisper Large-v3 (tùy chọn) | *(Tự tải từ HuggingFace khi chọn)* | ~3.1 GB | Chính xác tối đa cho máy khỏe |
 | Piper Tiếng Việt Offline | [`du_lieu/giong_piper/review_phim.onnx`](du_lieu/giong_piper/review_phim.onnx) (+ `.onnx.json`) | ~64 MB | Giọng Review Phim tiếng Việt offline |
 
 > **Lưu ý khi clone repo về máy mới:** Cài đặt [Git LFS](https://git-lfs.com/) trước khi clone hoặc chạy:
@@ -126,7 +127,7 @@ cinemac:
   whisper-model-dir: ./du_lieu/models
   whisper-model-base-url: https://huggingface.co/ggerganov/whisper.cpp/resolve/main
   whisper-preload: true
-  whisper-default-model: large-v3-turbo-q5_0
+  whisper-default-model: large-v3-turbo
   piper-cmd: ./du_lieu/piper_venv/Scripts/piper.exe
   piper-model-dir: ./du_lieu/giong_piper
   aistudio-url: https://aistudio.google.com/prompts/new_chat
@@ -136,7 +137,7 @@ cinemac:
 
 ## 6. Build, Kiểm thử & Khởi chạy
 
-### Build JAR & chạy toàn bộ 20 bài kiểm thử (`InProcessAiTest` + `StudioFunctionalTest`)
+### Build JAR & chạy toàn bộ 21 bài kiểm thử (`InProcessAiTest` + `StudioFunctionalTest`)
 ```powershell
 mvn clean test package
 ```

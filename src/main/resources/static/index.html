@@ -509,7 +509,8 @@
             <div class="row">
               <label>Nguồn phụ đề</label>
               <select id="subtitleMode" style="width:220px">
-                <option value="auto">1 - Tự động Kép (.SRT → Softsub → Whisper JNI)</option>
+                <option value="kep_v5">1 - Tự động Kép v5 (.SRT → Softsub → Whisper No-VAD + Bù Chữ Cứng OCR)</option>
+                <option value="auto">1b - Tự động (.SRT → Softsub → Whisper JNI + VAD)</option>
                 <option value="whisper_jni">2 - Whisper JNI In-Process (Nghe thoại + VAD)</option>
                 <option value="rapid_ocr">3 - RapidOCR ONNX (Quét chữ cứng Hardsub)</option>
                 <option value="srt_only">4 - Chỉ dùng tệp .SRT gốc đi kèm để dịch</option>
@@ -519,8 +520,9 @@
             <div class="row">
               <label>Model nghe (Whisper)</label>
               <select id="whisperModel" style="width:210px">
-                <option value="large-v3-turbo-q5_0" selected>large-v3-turbo-q5_0 (~547 MB · Chuẩn nhất)</option>
-                <option value="large-v3-turbo">large-v3-turbo (~1.55 GB · Chính xác tối đa)</option>
+                <option value="large-v3-turbo" selected>large-v3-turbo (~1.55 GB · Nhanh & chuẩn — Khuyên dùng)</option>
+                <option value="large-v3">large-v3 (~3.1 GB · Chính xác tối đa — Máy khỏe, tự tải lần đầu)</option>
+                <option value="large-v3-turbo-q5_0">large-v3-turbo-q5_0 (~547 MB · Nhẹ RAM)</option>
                 <option value="medium-q5_0">medium-q5_0 (~514 MB · Cân bằng)</option>
                 <option value="medium">medium (~1.5 GB)</option>
                 <option value="small">small (~466 MB)</option>
@@ -1425,8 +1427,8 @@
         const res = await fetch('/api/settings');
         if (!res.ok) return;
         const s = await res.json();
-        document.getElementById('subtitleMode').value = s.subtitleMode || 'auto';
-        document.getElementById('whisperModel').value = s.whisperModel || 'large-v3-turbo-q5_0';
+        document.getElementById('subtitleMode').value = s.subtitleMode || 'kep_v5';
+        document.getElementById('whisperModel').value = s.whisperModel || 'large-v3-turbo';
         document.getElementById('vadEnabled').checked = s.vadEnabled !== false;
         document.getElementById('aiProvider').value = s.aiProvider || 'aistudio_web';
         document.getElementById('geminiApiKey').value = s.geminiApiKey || '';

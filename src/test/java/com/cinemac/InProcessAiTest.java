@@ -27,6 +27,38 @@ import static org.junit.jupiter.api.Assertions.*;
 class InProcessAiTest {
 
     @Test
+    void kepV5MergesOnlyMissingOcrLinesAndLargeV3IsSupported() {
+        assertEquals("large-v3", WhisperInProcessService.sanitizeModelName("large-v3"));
+        assertEquals("large-v3-turbo", WhisperInProcessService.sanitizeModelName("không-có"));
+
+        List<SubtitleSegment> whisper = List.of(
+                new SubtitleSegment(1, 0.0, 3.0, "叶先生,您来晚了。"),
+                new SubtitleSegment(2, 10.0, 13.0, "我说过去吧。")
+        );
+        List<SubtitleSegment> ocr = List.of(
+                new SubtitleSegment(1, 0.1, 2.9, "叶先生您来晚了"),     // trùng nội dung + thời gian -> bỏ
+                new SubtitleSegment(2, 5.0, 7.0, "你可以走了。"),         // Whisper sót -> chèn
+                new SubtitleSegment(3, 10.2, 12.8, "完全不同的字"),       // trùng thời gian -> bỏ
+                new SubtitleSegment(4, 15.0, 16.0, "DC"),                 // rác ASCII < 2 chữ Hán -> bỏ
+                new SubtitleSegment(5, 20.0, 20.2, "太短了")              // < 0.55s -> bỏ
+        );
+        List<SubtitleSegment> merged = com.cinemac.service.SubtitleService.mergeOcrIntoWhisper(whisper, ocr, "zh");
+        assertEquals(3, merged.size());
+        assertEquals("你可以走了。", merged.get(1).getChu());
+        assertEquals(2, merged.get(1).getIndex());
+        assertEquals(3, merged.get(2).getIndex());
+
+        List<SubtitleSegment> rawHallu = List.of(
+                new SubtitleSegment(1, 1.0, 2.5, "字幕志愿者 李宗盛"),
+                new SubtitleSegment(2, 3.0, 4.5, "estoy hot"),
+                new SubtitleSegment(3, 5.0, 6.5, "顾星晚，我们分手吧。")
+        );
+        List<SubtitleSegment> cleaned = WhisperInProcessService.postProcessSegments(rawHallu, new double[0], 0.01, "zh");
+        assertEquals(1, cleaned.size());
+        assertEquals("顾星晚，我们分手吧。", cleaned.get(0).getChu());
+    }
+
+    @Test
     void whisperJniNativeLibraryLoadsWithoutPath() throws Exception {
         WhisperJNI.loadLibrary();
         WhisperJNI jni = new WhisperJNI();
