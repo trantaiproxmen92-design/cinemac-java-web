@@ -1,0 +1,530 @@
+package com.cinemac.service;
+
+import com.cinemac.config.CineMacProperties;
+import com.cinemac.model.GoogleAccount;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import jakarta.annotation.PreDestroy;
+import org.springframework.stereotype.Service;
+
+import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.WebSocket;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.time.Duration;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * Pure Java 17 Chrome DevTools Protocol (CDP) automation service.
+ * - Opens a clean normal Edge window (no automation/debug flags) so Google Sign-In never blocks Gmail login
+ * - Launches Edge in headless CDP mode (`--remote-allow-origins=*`) for background translation
+ * - Persists account status in `du_lieu/tai_khoan_google.json`
+ */
+@Service
+public class CdpAiStudioService {
+
+    private final CineMacProperties props;
+    private final ObjectMapper mapper;
+    private final AppLogService appLog;
+    private final HttpClient httpClient;
+    private final Map<String, Process> runningBrowsers = new ConcurrentHashMap<>();
+    private final Map<String, GoogleAccount> accounts = new ConcurrentHashMap<>();
+
+    public CdpAiStudioService(CineMacProperties props, ObjectMapper mapper, AppLogService appLog) {
+        this.props = props;
+        this.mapper = mapper;
+        this.appLog = appLog;
+        this.httpClient = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(10))
+                .build();
+        initAccounts();
+    }
+
+    private void initAccounts() {
+        Path file = accountsFilePath();
+        if (Files.exists(file)) {
+            try {
+                Map<String, GoogleAccount> loaded = mapper.readValue(file.toFile(), new TypeReference<>() {});
+                if (loaded != null && !loaded.isEmpty()) {
+                    accounts.putAll(loaded);
+                    return;
+                }
+            } catch (Exception e) {
+                appLog.warn("CDP", "Không đọc được tai_khoan_google.json, dùng mặc định: " + e.getMessage());
+            }
+        }
+        accounts.put("1", new GoogleAccount("1", "Tài khoản Gmail #1", 9222));
+        accounts.put("2", new GoogleAccount("2", "Tài khoản Gmail #2", 9223));
+        saveAccounts();
+    }
+
+    private Path accountsFilePath() {
+        return Paths.get(props.getDataDir(), "tai_khoan_google.json");
+    }
+
+    private synchronized void saveAccounts() {
+        try {
+            Path file = accountsFilePath();
+            Files.createDirectories(file.getParent());
+            mapper.writerWithDefaultPrettyPrinter().writeValue(file.toFile(), accounts);
+        } catch (Exception e) {
+            appLog.warn("CDP", "Lỗi lưu tai_khoan_google.json: " + e.getMessage());
+        }
+    }
+
+    public List<GoogleAccount> listAccounts() {
+        List<GoogleAccount> list = new ArrayList<>(accounts.values());
+        list.sort(Comparator.comparing(GoogleAccount::getId));
+        return list;
+    }
+
+    private Path profileDirFor(String accountId) {
+        return Paths.get(props.getDataDir(), "chrome_ai", "acc_" + accountId).toAbsolutePath().normalize();
+    }
+
+    /**
+     * Step 1 (headless=false): Open visible Edge window (via Start-Process -WindowStyle Normal)
+     * without debug/automation flags so Google allows Gmail login.
+     * Step 2 (headless=true): Restart Edge in headless CDP mode (`--remote-allow-origins=*`) and verify login.
+     */
+    public GoogleAccount openLoginBrowser(String accountId, boolean headless) throws Exception {
+        Path browserExe = Paths.get(props.getBrowserPath());
+        if (!Files.exists(browserExe)) {
+            throw new IllegalStateException("Không tìm thấy trình duyệt Edge tại: " + props.getBrowserPath());
+        }
+
+        GoogleAccount acc = accounts.computeIfAbsent(accountId,
+                id -> new GoogleAccount(id, "Tài khoản Gmail #" + id, 9221 + Integer.parseInt(id)));
+
+        stopBrowser(accountId);
+
+        Path profileDir = profileDirFor(accountId);
+        Files.createDirectories(profileDir);
+
+        if (headless) {
+            List<String> cmd = List.of(
+                    props.getBrowserPath(),
+                    "--headless=new",
+                    "--remote-debugging-port=" + acc.getDebugPort(),
+                    "--remote-allow-origins=*",
+                    "--user-data-dir=" + profileDir,
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-blink-features=AutomationControlled",
+                    "--disable-features=EnableBoundSessionCredentials,DeviceBoundSessions",
+                    "--disable-background-timer-throttling",
+                    "--disable-backgrounding-occluded-windows",
+                    "--disable-renderer-backgrounding",
+                    props.getAistudioUrl()
+            );
+            appLog.info("CDP", "Đang mở Edge chạy ngầm cho Tài khoản #" + accountId + " trên port " + acc.getDebugPort());
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.redirectErrorStream(true);
+            Process p = pb.start();
+            runningBrowsers.put(accountId, p);
+
+            waitForDebugPort(acc.getDebugPort(), 15);
+            return checkAccountStatus(accountId);
+        }
+
+        String loginUrl = "https://accounts.google.com/ServiceLogin?continue="
+                + java.net.URLEncoder.encode(props.getAistudioUrl(), java.nio.charset.StandardCharsets.UTF_8);
+
+        List<String> edgeArgs = List.of(
+                "--user-data-dir=" + profileDir,
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--new-window",
+                "--disable-features=EnableBoundSessionCredentials,DeviceBoundSessions",
+                "--window-position=90,55",
+                "--window-size=1220,820",
+                loginUrl
+        );
+
+        appLog.info("CDP", "Đang mở cửa sổ Edge hiển thị cho Tài khoản #" + accountId + " (" + profileDir + ")...");
+        if (System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win")) {
+            String psArgs = edgeArgs.stream()
+                    .map(a -> "'" + a.replace("'", "''") + "'")
+                    .collect(java.util.stream.Collectors.joining(","));
+            String psScript = "Start-Process -FilePath '"
+                    + props.getBrowserPath().replace("'", "''")
+                    + "' -WindowStyle Normal -ArgumentList @(" + psArgs + ")";
+            Process p = new ProcessBuilder(
+                    "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psScript)
+                    .redirectErrorStream(true)
+                    .start();
+            p.waitFor(5, TimeUnit.SECONDS);
+        } else {
+            List<String> cmd = new ArrayList<>();
+            cmd.add(props.getBrowserPath());
+            cmd.addAll(edgeArgs);
+            Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+            runningBrowsers.put(accountId, p);
+        }
+
+        acc.setStatus("Đang mở cửa sổ đăng nhập Gmail — hãy đăng nhập rồi bấm Xác Nhận");
+        saveAccounts();
+        return acc;
+    }
+
+    public GoogleAccount checkAccountStatus(String accountId) {
+        GoogleAccount acc = accounts.get(accountId);
+        if (acc == null) {
+            throw new IllegalArgumentException("Không tìm thấy tài khoản #" + accountId);
+        }
+        if (!isPortAlive(acc.getDebugPort())) {
+            acc.setStatus("Chưa chạy ngầm (Port " + acc.getDebugPort() + " đóng)");
+            saveAccounts();
+            return acc;
+        }
+        try {
+            HttpRequest req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + acc.getDebugPort() + "/json"))
+                    .timeout(Duration.ofSeconds(5)).GET().build();
+            HttpResponse<String> res = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+            JsonNode list = mapper.readTree(res.body());
+            String detectedUrl = "";
+            for (JsonNode tab : list) {
+                if ("page".equals(tab.path("type").asText())) {
+                    detectedUrl = tab.path("url").asText("");
+                    if (detectedUrl.contains("aistudio.google.com") || detectedUrl.contains("accounts.google.com")) {
+                        break;
+                    }
+                }
+            }
+            if (detectedUrl.contains("accounts.google.com")) {
+                acc.setStatus("Chưa đăng nhập Gmail (vui lòng bấm Mở Cửa Sổ Login)");
+                appLog.warn("CDP", "Tài khoản #" + accountId + " bị chuyển hướng tới trang đăng nhập: " + detectedUrl);
+            } else if (detectedUrl.contains("aistudio.google.com")) {
+                acc.setStatus("Sẵn sàng chạy ngầm (Port " + acc.getDebugPort() + ")");
+                appLog.info("CDP", "Tài khoản #" + accountId + " đã đăng nhập & sẵn sàng chạy ngầm trên port " + acc.getDebugPort());
+            } else {
+                acc.setStatus("Đang chạy ngầm (Port " + acc.getDebugPort() + ")");
+                appLog.info("CDP", "Tài khoản #" + accountId + " đang chạy ngầm, URL tab hiện tại: " + detectedUrl);
+            }
+        } catch (Exception e) {
+            acc.setStatus("Lỗi kiểm tra CDP: " + e.getMessage());
+            appLog.error("CDP", "Lỗi kiểm tra trạng thái Tài khoản #" + accountId, e);
+        }
+        saveAccounts();
+        return acc;
+    }
+
+    public GoogleAccount stopAccountBrowser(String accountId) {
+        GoogleAccount acc = accounts.get(accountId);
+        if (acc == null) {
+            throw new IllegalArgumentException("Không tìm thấy tài khoản #" + accountId);
+        }
+        stopBrowser(accountId);
+        acc.setStatus("Đã tắt trình duyệt");
+        saveAccounts();
+        return acc;
+    }
+
+    public void stopBrowser(String accountId) {
+        int killed = 0;
+        Process existing = runningBrowsers.remove(accountId);
+        if (existing != null && existing.isAlive()) {
+            existing.destroy();
+            killed++;
+        }
+
+        // Only terminate Edge processes bound to this exact normalized profileDir
+        Path profileDir = profileDirFor(accountId);
+        String exactProfilePath = profileDir.toString().toLowerCase(Locale.ROOT);
+        List<ProcessHandle> targets = ProcessHandle.allProcesses()
+                .filter(ph -> {
+                    Optional<String> cmd = ph.info().commandLine();
+                    if (cmd.isEmpty()) return false;
+                    String lower = cmd.get().toLowerCase(Locale.ROOT);
+                    return lower.contains(exactProfilePath);
+                })
+                .toList();
+
+        for (ProcessHandle ph : targets) {
+            try {
+                if (ph.isAlive()) {
+                    ph.destroy();
+                    killed++;
+                }
+            } catch (Exception ignored) {}
+        }
+
+        long deadline = System.currentTimeMillis() + 2000;
+        while (System.currentTimeMillis() < deadline) {
+            boolean anyAlive = targets.stream().anyMatch(ProcessHandle::isAlive);
+            if (!anyAlive) break;
+            try { Thread.sleep(150); } catch (InterruptedException ignored) { break; }
+        }
+        for (ProcessHandle ph : targets) {
+            if (ph.isAlive()) {
+                try { ph.destroyForcibly(); } catch (Exception ignored) {}
+            }
+        }
+
+        // Wait briefly for Edge profile lockfile to release
+        Path lockFile = profileDir.resolve("lockfile");
+        for (int i = 0; i < 10 && Files.exists(lockFile); i++) {
+            try { Thread.sleep(150); } catch (InterruptedException ignored) { break; }
+        }
+
+        if (killed > 0) {
+            appLog.info("CDP", "Đã đóng " + killed + " tiến trình Edge của Tài khoản #" + accountId);
+        }
+    }
+
+    /**
+     * Connects to the running browser's CDP WebSocket and runs a prompt on AI Studio Web.
+     */
+    public String runPromptOnAiStudio(String accountId, String prompt, int timeoutSec) throws Exception {
+        GoogleAccount acc = accounts.get(accountId);
+        if (acc == null) {
+            throw new IllegalArgumentException("Không tìm thấy tài khoản #" + accountId);
+        }
+
+        if (!isPortAlive(acc.getDebugPort())) {
+            appLog.info("CDP", "Tài khoản #" + accountId + " chưa mở CDP port, tự khởi động chạy ngầm...");
+            openLoginBrowser(accountId, true);
+        }
+
+        String wsUrl = createOrGetAiStudioTabWsUrl(acc.getDebugPort());
+        appLog.info("CDP", "Kết nối WebSocket CDP Tài khoản #" + accountId + ": " + wsUrl);
+
+        try (CdpSession cdp = new CdpSession(httpClient, mapper, wsUrl)) {
+            appLog.info("CDP", "[#" + accountId + "] Mở trang " + props.getAistudioUrl());
+            cdp.call("Page.navigate", Map.of("url", props.getAistudioUrl()));
+            Thread.sleep(3000);
+
+            String currentUrl = cdp.evalString("window.location.href");
+            if (currentUrl.contains("accounts.google.com")) {
+                acc.setStatus("Chưa đăng nhập Gmail (vui lòng bấm Mở Cửa Sổ Login)");
+                saveAccounts();
+                throw new IllegalStateException("Tài khoản #" + accountId + " chưa đăng nhập Gmail. Hãy mở 'Login AI Studio' để đăng nhập trước.");
+            }
+
+            String waitInputJs = """
+                (() => {
+                    const el = document.querySelector('textarea[aria-label*="prompt" i], textarea, ms-prompt-input-wrapper textarea, [contenteditable="true"]');
+                    return el ? true : false;
+                })()
+                """;
+            appLog.info("CDP", "[#" + accountId + "] Đang chờ ô nhập prompt trên AI Studio...");
+            waitForJsTrue(cdp, waitInputJs, 25);
+
+            String escapedPrompt = mapper.writeValueAsString(prompt);
+            String injectJs = """
+                (() => {
+                    const text = %s;
+                    const ta = document.querySelector('textarea[aria-label*="prompt" i], ms-prompt-input-wrapper textarea, textarea');
+                    if (ta) {
+                        const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+                        setter.call(ta, text);
+                        ta.dispatchEvent(new Event('input', { bubbles: true }));
+                        ta.dispatchEvent(new Event('change', { bubbles: true }));
+                        return 'TEXTAREA_OK';
+                    }
+                    const ce = document.querySelector('[contenteditable="true"]');
+                    if (ce) {
+                        ce.focus();
+                        ce.innerText = text;
+                        ce.dispatchEvent(new InputEvent('input', { bubbles: true }));
+                        return 'CE_OK';
+                    }
+                    return 'NO_INPUT';
+                })()
+                """.formatted(escapedPrompt);
+
+            String injectRes = cdp.evalString(injectJs);
+            appLog.info("CDP", "[#" + accountId + "] Bơm prompt: " + injectRes + " (" + prompt.length() + " ký tự)");
+            if ("NO_INPUT".equals(injectRes)) {
+                throw new IllegalStateException("Không tìm thấy ô nhập prompt trên AI Studio (có thể chưa đăng nhập Gmail).");
+            }
+            Thread.sleep(600);
+
+            String clickRunJs = """
+                (() => {
+                    const btn = document.querySelector('button[aria-label*="Run" i], button.run-button, ms-run-button button');
+                    if (btn && !btn.disabled) { btn.click(); return 'CLICKED'; }
+                    return 'NOT_FOUND';
+                })()
+                """;
+            String clickRes = cdp.evalString(clickRunJs);
+            appLog.info("CDP", "[#" + accountId + "] Kích hoạt Run: " + clickRes);
+            if (!"CLICKED".equals(clickRes)) {
+                cdp.call("Input.dispatchKeyEvent", Map.of(
+                        "type", "keyDown", "modifiers", 2, "windowsVirtualKeyCode", 13, "key", "Enter"));
+                cdp.call("Input.dispatchKeyEvent", Map.of(
+                        "type", "keyUp", "modifiers", 2, "windowsVirtualKeyCode", 13, "key", "Enter"));
+            }
+
+            String reply = pollAiStudioResponse(cdp, accountId, timeoutSec);
+            appLog.info("CDP", "[#" + accountId + "] Đã nhận kết quả dịch (" + reply.length() + " ký tự).");
+            return reply;
+        }
+    }
+
+    private String pollAiStudioResponse(CdpSession cdp, String accountId, int timeoutSec) throws Exception {
+        long deadline = System.currentTimeMillis() + timeoutSec * 1000L;
+        String lastText = "";
+        int stableTicks = 0;
+
+        String extractJs = """
+            (() => {
+                const stopBtn = document.querySelector('button[aria-label*="Stop" i]');
+                const turns = document.querySelectorAll('ms-chat-turn[data-turn-role="Model"], .model-prompt-container, ms-cmark-node');
+                let text = '';
+                if (turns.length > 0) {
+                    text = turns[turns.length - 1].innerText || '';
+                }
+                return JSON.stringify({ generating: !!stopBtn, text: text.trim() });
+            })()
+            """;
+
+        while (System.currentTimeMillis() < deadline) {
+            Thread.sleep(1200);
+            String raw = cdp.evalString(extractJs);
+            if (raw == null || raw.isBlank()) continue;
+            JsonNode node = mapper.readTree(raw);
+            boolean generating = node.path("generating").asBoolean(false);
+            String text = node.path("text").asText("");
+
+            if (!text.isEmpty() && text.equals(lastText) && !generating) {
+                stableTicks++;
+                if (stableTicks >= 2) {
+                    return text;
+                }
+            } else {
+                stableTicks = 0;
+                lastText = text;
+            }
+        }
+        if (!lastText.isEmpty()) {
+            appLog.warn("CDP", "[#" + accountId + "] Hết timeout nhưng đã thu được văn bản tạm thời.");
+            return lastText;
+        }
+        throw new TimeoutException("AI Studio Web phản hồi quá thời gian (" + timeoutSec + "s).");
+    }
+
+    private void waitForJsTrue(CdpSession cdp, String js, int maxSeconds) throws Exception {
+        long deadline = System.currentTimeMillis() + maxSeconds * 1000L;
+        while (System.currentTimeMillis() < deadline) {
+            if (Boolean.TRUE.equals(cdp.evalBoolean(js))) {
+                return;
+            }
+            Thread.sleep(700);
+        }
+        throw new TimeoutException("Hết thời gian chờ phần tử trên AI Studio Web.");
+    }
+
+    private boolean isPortAlive(int port) {
+        try {
+            HttpRequest req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/json/version"))
+                    .timeout(Duration.ofSeconds(2)).GET().build();
+            HttpResponse<String> res = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+            return res.statusCode() == 200;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void waitForDebugPort(int port, int maxSec) throws InterruptedException {
+        for (int i = 0; i < maxSec * 2; i++) {
+            if (isPortAlive(port)) return;
+            Thread.sleep(500);
+        }
+        throw new IllegalStateException("Trình duyệt không mở được cổng CDP " + port + " (có thể profile đang bị tiến trình Edge khác giữ).");
+    }
+
+    private String createOrGetAiStudioTabWsUrl(int port) throws Exception {
+        HttpRequest req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/json"))
+                .timeout(Duration.ofSeconds(5)).GET().build();
+        HttpResponse<String> res = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+        JsonNode list = mapper.readTree(res.body());
+        for (JsonNode tab : list) {
+            if ("page".equals(tab.path("type").asText()) && tab.has("webSocketDebuggerUrl")) {
+                return tab.get("webSocketDebuggerUrl").asText();
+            }
+        }
+        HttpRequest newTab = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/json/new?" + props.getAistudioUrl()))
+                .PUT(HttpRequest.BodyPublishers.noBody()).build();
+        HttpResponse<String> newRes = httpClient.send(newTab, HttpResponse.BodyHandlers.ofString());
+        return mapper.readTree(newRes.body()).get("webSocketDebuggerUrl").asText();
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        for (String id : List.copyOf(runningBrowsers.keySet())) {
+            stopBrowser(id);
+        }
+    }
+
+    private static class CdpSession implements AutoCloseable, WebSocket.Listener {
+        private final ObjectMapper mapper;
+        private final WebSocket ws;
+        private final AtomicInteger seq = new AtomicInteger(1);
+        private final Map<Integer, CompletableFuture<JsonNode>> pending = new ConcurrentHashMap<>();
+        private final StringBuilder frameBuffer = new StringBuilder();
+
+        CdpSession(HttpClient client, ObjectMapper mapper, String wsUrl) throws Exception {
+            this.mapper = mapper;
+            this.ws = client.newWebSocketBuilder()
+                    .buildAsync(URI.create(wsUrl), this)
+                    .get(10, TimeUnit.SECONDS);
+        }
+
+        JsonNode call(String method, Map<String, ?> params) throws Exception {
+            int id = seq.getAndIncrement();
+            ObjectNode payload = mapper.createObjectNode();
+            payload.put("id", id);
+            payload.put("method", method);
+            if (params != null) {
+                payload.set("params", mapper.valueToTree(params));
+            }
+            CompletableFuture<JsonNode> fut = new CompletableFuture<>();
+            pending.put(id, fut);
+            ws.sendText(mapper.writeValueAsString(payload), true);
+            return fut.get(30, TimeUnit.SECONDS);
+        }
+
+        String evalString(String js) throws Exception {
+            JsonNode res = call("Runtime.evaluate", Map.of("expression", js, "returnByValue", true));
+            return res.path("result").path("result").path("value").asText("");
+        }
+
+        Boolean evalBoolean(String js) throws Exception {
+            JsonNode res = call("Runtime.evaluate", Map.of("expression", js, "returnByValue", true));
+            return res.path("result").path("result").path("value").asBoolean(false);
+        }
+
+        @Override
+        public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
+            frameBuffer.append(data);
+            if (last) {
+                String msg = frameBuffer.toString();
+                frameBuffer.setLength(0);
+                try {
+                    JsonNode node = mapper.readTree(msg);
+                    if (node.has("id")) {
+                        CompletableFuture<JsonNode> fut = pending.remove(node.get("id").asInt());
+                        if (fut != null) fut.complete(node);
+                    }
+                } catch (Exception ignored) {}
+            }
+            return WebSocket.Listener.super.onText(webSocket, data, last);
+        }
+
+        @Override
+        public void close() {
+            try { ws.sendClose(WebSocket.NORMAL_CLOSURE, "done").get(2, TimeUnit.SECONDS); }
+            catch (Exception ignored) {}
+        }
+    }
+}

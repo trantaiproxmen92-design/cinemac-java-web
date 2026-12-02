@@ -1,0 +1,20 @@
+server:
+  port: 8088
+
+spring:
+  servlet:
+    multipart:
+      max-file-size: 2GB
+      max-request-size: 2GB
+
+cinemac:
+  data-dir: ./du_lieu
+  ffmpeg-path: C:/Users/thanh/Downloads/GUI KHACH - CineMac AI Studio v2.0/GUI KHACH - CineMac AI Studio v2.0/bin/ffmpeg.exe
+  ffprobe-path: C:/Users/thanh/Downloads/GUI KHACH - CineMac AI Studio v2.0/GUI KHACH - CineMac AI Studio v2.0/bin/ffprobe.exe
+  browser-path: C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe
+  whisper-model-dir: ./du_lieu/models
+  whisper-model-base-url: https://huggingface.co/ggerganov/whisper.cpp/resolve/main
+  whisper-preload: true
+  whisper-default-model: small
+  piper-cmd: piper
+  aistudio-url: https://aistudio.google.com/prompts/new_chat

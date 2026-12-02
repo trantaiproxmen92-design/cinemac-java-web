@@ -1,0 +1,26 @@
+# Build output
+target/
+*.jar
+*.war
+*.ear
+
+# Runtime data, browser profiles/cookies, downloaded AI models, media files
+du_lieu/
+*.bin
+*.onnx
+*.mp4
+*.mkv
+*.avi
+*.wav
+*.mp3
+*.srt
+
+# IDE & OS
+.idea/
+*.iml
+.vscode/
+.classpath
+.project
+.settings/
+.DS_Store
+Thumbs.db

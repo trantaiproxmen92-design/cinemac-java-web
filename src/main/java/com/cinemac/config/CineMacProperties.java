@@ -1,0 +1,38 @@
+package com.cinemac.config;
+
+import org.springframework.boot.context.properties.ConfigurationProperties;
+
+@ConfigurationProperties(prefix = "cinemac")
+public class CineMacProperties {
+    private String dataDir = "./du_lieu";
+    private String ffmpegPath = "ffmpeg";
+    private String ffprobePath = "ffprobe";
+    private String browserPath = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
+    private String whisperModelDir = "./du_lieu/models";
+    private String whisperModelBaseUrl = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
+    private boolean whisperPreload = true;
+    private String whisperDefaultModel = "small";
+    private String piperCmd = "piper";
+    private String aistudioUrl = "https://aistudio.google.com/prompts/new_chat";
+
+    public String getDataDir() { return dataDir; }
+    public void setDataDir(String dataDir) { this.dataDir = dataDir; }
+    public String getFfmpegPath() { return ffmpegPath; }
+    public void setFfmpegPath(String ffmpegPath) { this.ffmpegPath = ffmpegPath; }
+    public String getFfprobePath() { return ffprobePath; }
+    public void setFfprobePath(String ffprobePath) { this.ffprobePath = ffprobePath; }
+    public String getBrowserPath() { return browserPath; }
+    public void setBrowserPath(String browserPath) { this.browserPath = browserPath; }
+    public String getWhisperModelDir() { return whisperModelDir; }
+    public void setWhisperModelDir(String whisperModelDir) { this.whisperModelDir = whisperModelDir; }
+    public String getWhisperModelBaseUrl() { return whisperModelBaseUrl; }
+    public void setWhisperModelBaseUrl(String whisperModelBaseUrl) { this.whisperModelBaseUrl = whisperModelBaseUrl; }
+    public boolean isWhisperPreload() { return whisperPreload; }
+    public void setWhisperPreload(boolean whisperPreload) { this.whisperPreload = whisperPreload; }
+    public String getWhisperDefaultModel() { return whisperDefaultModel; }
+    public void setWhisperDefaultModel(String whisperDefaultModel) { this.whisperDefaultModel = whisperDefaultModel; }
+    public String getPiperCmd() { return piperCmd; }
+    public void setPiperCmd(String piperCmd) { this.piperCmd = piperCmd; }
+    public String getAistudioUrl() { return aistudioUrl; }
+    public void setAistudioUrl(String aistudioUrl) { this.aistudioUrl = aistudioUrl; }
+}
