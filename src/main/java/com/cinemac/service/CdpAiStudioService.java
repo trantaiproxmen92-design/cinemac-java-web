@@ -38,6 +38,7 @@ public class CdpAiStudioService {
     private final HttpClient httpClient;
     private final Map<String, Process> runningBrowsers = new ConcurrentHashMap<>();
     private final Map<String, GoogleAccount> accounts = new ConcurrentHashMap<>();
+    private final Map<String, Object> accountLocks = new ConcurrentHashMap<>();
 
     public CdpAiStudioService(CineMacProperties props, ObjectMapper mapper, AppLogService appLog) {
         this.props = props;
@@ -91,12 +92,22 @@ public class CdpAiStudioService {
         return Paths.get(props.getDataDir(), "chrome_ai", "acc_" + accountId).toAbsolutePath().normalize();
     }
 
+    private Object lockFor(String accountId) {
+        return accountLocks.computeIfAbsent(accountId, k -> new Object());
+    }
+
     /**
      * Step 1 (headless=false): Open visible Edge window (via Start-Process -WindowStyle Normal)
      * without debug/automation flags so Google allows Gmail login.
      * Step 2 (headless=true): Restart Edge in headless CDP mode (`--remote-allow-origins=*`) and verify login.
      */
     public GoogleAccount openLoginBrowser(String accountId, boolean headless) throws Exception {
+        synchronized (lockFor(accountId)) {
+            return openLoginBrowserInternal(accountId, headless);
+        }
+    }
+
+    private GoogleAccount openLoginBrowserInternal(String accountId, boolean headless) throws Exception {
         Path browserExe = Paths.get(props.getBrowserPath());
         if (!Files.exists(browserExe)) {
             throw new IllegalStateException("Không tìm thấy trình duyệt Edge tại: " + props.getBrowserPath());
@@ -177,6 +188,12 @@ public class CdpAiStudioService {
     }
 
     public GoogleAccount checkAccountStatus(String accountId) {
+        synchronized (lockFor(accountId)) {
+            return checkAccountStatusInternal(accountId);
+        }
+    }
+
+    private GoogleAccount checkAccountStatusInternal(String accountId) {
         GoogleAccount acc = accounts.get(accountId);
         if (acc == null) {
             throw new IllegalArgumentException("Không tìm thấy tài khoản #" + accountId);
@@ -219,14 +236,16 @@ public class CdpAiStudioService {
     }
 
     public GoogleAccount stopAccountBrowser(String accountId) {
-        GoogleAccount acc = accounts.get(accountId);
-        if (acc == null) {
-            throw new IllegalArgumentException("Không tìm thấy tài khoản #" + accountId);
+        synchronized (lockFor(accountId)) {
+            GoogleAccount acc = accounts.get(accountId);
+            if (acc == null) {
+                throw new IllegalArgumentException("Không tìm thấy tài khoản #" + accountId);
+            }
+            stopBrowser(accountId);
+            acc.setStatus("Đã tắt trình duyệt");
+            saveAccounts();
+            return acc;
         }
-        stopBrowser(accountId);
-        acc.setStatus("Đã tắt trình duyệt");
-        saveAccounts();
-        return acc;
     }
 
     public void stopBrowser(String accountId) {
@@ -237,42 +256,60 @@ public class CdpAiStudioService {
             killed++;
         }
 
-        // Only terminate Edge processes bound to this exact normalized profileDir
         Path profileDir = profileDirFor(accountId);
         String exactProfilePath = profileDir.toString().toLowerCase(Locale.ROOT);
-        List<ProcessHandle> targets = ProcessHandle.allProcesses()
-                .filter(ph -> {
-                    Optional<String> cmd = ph.info().commandLine();
-                    if (cmd.isEmpty()) return false;
-                    String lower = cmd.get().toLowerCase(Locale.ROOT);
-                    return lower.contains(exactProfilePath);
-                })
-                .toList();
 
-        for (ProcessHandle ph : targets) {
+        if (System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win")) {
             try {
-                if (ph.isAlive()) {
-                    ph.destroy();
-                    killed++;
+                String escapedPath = exactProfilePath.replace("'", "''");
+                String psScript = "$n=0; Get-CimInstance Win32_Process -Filter \"Name = 'msedge.exe'\" | "
+                        + "Where-Object { $_.CommandLine -and $_.CommandLine.ToLower().Contains('" + escapedPath + "') } | "
+                        + "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; $n++ }; "
+                        + "Write-Output $n";
+                Process p = new ProcessBuilder(
+                        "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psScript)
+                        .redirectErrorStream(true)
+                        .start();
+                String out = new String(p.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).trim();
+                p.waitFor(5, TimeUnit.SECONDS);
+                if (!out.isEmpty()) {
+                    try { killed += Integer.parseInt(out.lines().reduce((a, b) -> b).orElse("0").trim()); }
+                    catch (NumberFormatException ignored) {}
                 }
-            } catch (Exception ignored) {}
-        }
-
-        long deadline = System.currentTimeMillis() + 2000;
-        while (System.currentTimeMillis() < deadline) {
-            boolean anyAlive = targets.stream().anyMatch(ProcessHandle::isAlive);
-            if (!anyAlive) break;
-            try { Thread.sleep(150); } catch (InterruptedException ignored) { break; }
-        }
-        for (ProcessHandle ph : targets) {
-            if (ph.isAlive()) {
-                try { ph.destroyForcibly(); } catch (Exception ignored) {}
+            } catch (Exception e) {
+                appLog.warn("CDP", "Lỗi đóng tiến trình Edge qua WMI cho Tài khoản #" + accountId + ": " + e.getMessage());
+            }
+        } else {
+            List<ProcessHandle> targets = ProcessHandle.allProcesses()
+                    .filter(ph -> {
+                        Optional<String> cmd = ph.info().commandLine();
+                        return cmd.isPresent() && cmd.get().toLowerCase(Locale.ROOT).contains(exactProfilePath);
+                    })
+                    .toList();
+            for (ProcessHandle ph : targets) {
+                try {
+                    if (ph.isAlive()) {
+                        ph.destroy();
+                        killed++;
+                    }
+                } catch (Exception ignored) {}
+            }
+            for (ProcessHandle ph : targets) {
+                if (ph.isAlive()) {
+                    try { ph.destroyForcibly(); } catch (Exception ignored) {}
+                }
             }
         }
 
-        // Wait briefly for Edge profile lockfile to release
+        // Wait up to 3s for Edge profile lockfile and CDP port to release
         Path lockFile = profileDir.resolve("lockfile");
-        for (int i = 0; i < 10 && Files.exists(lockFile); i++) {
+        GoogleAccount acc = accounts.get(accountId);
+        int port = acc != null ? acc.getDebugPort() : -1;
+        long deadline = System.currentTimeMillis() + 3000;
+        while (System.currentTimeMillis() < deadline) {
+            boolean locked = Files.exists(lockFile);
+            boolean portBusy = port > 0 && isPortAlive(port);
+            if (!locked && !portBusy) break;
             try { Thread.sleep(150); } catch (InterruptedException ignored) { break; }
         }
 
