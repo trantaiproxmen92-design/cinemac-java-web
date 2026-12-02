@@ -14,6 +14,7 @@ public class CineMacProperties {
     private String whisperDefaultModel = "large-v3-turbo";
     private String piperCmd = "./du_lieu/piper_venv/Scripts/piper.exe";
     private String piperModelDir = "./du_lieu/giong_piper";
+    private String ytDlpPath = "./du_lieu/tools/yt-dlp.exe";
     private String aistudioUrl = "https://aistudio.google.com/prompts/new_chat";
 
     public String getDataDir() { return dataDir; }
@@ -36,6 +37,8 @@ public class CineMacProperties {
     public void setPiperCmd(String piperCmd) { this.piperCmd = piperCmd; }
     public String getPiperModelDir() { return piperModelDir; }
     public void setPiperModelDir(String piperModelDir) { this.piperModelDir = piperModelDir; }
+    public String getYtDlpPath() { return ytDlpPath; }
+    public void setYtDlpPath(String ytDlpPath) { this.ytDlpPath = ytDlpPath; }
     public String getAistudioUrl() { return aistudioUrl; }
     public void setAistudioUrl(String aistudioUrl) { this.aistudioUrl = aistudioUrl; }
 }

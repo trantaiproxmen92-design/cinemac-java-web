@@ -17,7 +17,12 @@ du_lieu/xuat/*
 !du_lieu/xuat/.gitkeep
 du_lieu/tai_nguyen/*
 !du_lieu/tai_nguyen/.gitkeep
+du_lieu/kho_phim/*
+!du_lieu/kho_phim/.gitkeep
+du_lieu/tools/*
+!du_lieu/tools/.gitkeep
 du_lieu/piper_venv/
+*.exe
 *.mp4
 *.mkv
 *.avi

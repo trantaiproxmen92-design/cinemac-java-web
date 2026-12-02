@@ -1,0 +1,1473 @@
+package com.cinemac.service;
+
+import com.cinemac.config.CineMacProperties;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.stereotype.Service;
+
+import java.io.IOException;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.time.Duration;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
+
+/**
+ * Movie Repository & Multi-threaded Batch Downloader service.
+ * Supports:
+ * - KKPhim & OPhim (https://phimapi.com) & NguonC (https://phim.nguonc.com)
+ * - Chinese VOD & Short Drama catalogs via MacCMS JSON APIs (cj.lziapi.com + cj.ffzyapi.com):
+ *   iQIYI, Tencent, Youku, MangoTV, Hongguo, DramaBox, Sohu, 1905, Tudou, PPTV, Wasu, LeTV, AI Comic
+ * - Bilibili, Douyin (Bilibili curated + URL), AcFun (rest/pc-direct API + yt-dlp), YouTube (yt-dlp)
+ * - Direct M3U8/MP4 & Smart Webpage Title -> M3U8 fallback extraction (e.g. hongguoduanju.com)
+ * - Parallel episode download queue, cancel control, FFmpeg concat merge, and local kho_phim management
+ */
+@Service
+public class MovieRepoService {
+
+    private static final String USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    private static final String LZ_API = "https://cj.lziapi.com/api.php/provide/vod/";
+    private static final String FF_API = "https://cj.ffzyapi.com/api.php/provide/vod/";
+    private static final String NGUONC_API = "https://phim.nguonc.com/api";
+    private static final String ACFUN_ORIGIN = "https://www.acfun.cn/";
+
+    private record MacCmsSourceSpec(String label, String apiBase, String defaultTypeId, String note) {}
+
+    private static final Map<String, MacCmsSourceSpec> MACCMS_SOURCES = Map.ofEntries(
+            Map.entry("lziapi", new MacCmsSourceSpec("Kho TQ Tổng Hợp", LZ_API, "", "Tất cả phim & ngắn tập M3U8")),
+            Map.entry("hongguo", new MacCmsSourceSpec("Hồng Quả (Ngắn Tập)", LZ_API, "46", "Phim ngắn tập & AI Mạn Kịch M3U8")),
+            Map.entry("dramabox", new MacCmsSourceSpec("DramaBox", FF_API, "36", "Phim ngắn tập DramaBox M3U8")),
+            Map.entry("iqiyi", new MacCmsSourceSpec("iQIYI", LZ_API, "13", "Phim bộ Trung Quốc M3U8")),
+            Map.entry("tencent", new MacCmsSourceSpec("Tencent", FF_API, "13", "Phim bộ Tencent M3U8")),
+            Map.entry("youku", new MacCmsSourceSpec("Youku", LZ_API, "2", "Phim bộ dài tập M3U8")),
+            Map.entry("mangotv", new MacCmsSourceSpec("MangoTV", LZ_API, "25", "Show & giải trí M3U8")),
+            Map.entry("sohu", new MacCmsSourceSpec("Sohu", LZ_API, "1", "Phim điện ảnh M3U8")),
+            Map.entry("m1905", new MacCmsSourceSpec("1905 Điện Ảnh", FF_API, "1", "Phim điện ảnh HD M3U8")),
+            Map.entry("tudou", new MacCmsSourceSpec("Tudou", LZ_API, "4", "Hoạt hình 3D & Anime M3U8")),
+            Map.entry("pptv", new MacCmsSourceSpec("PPTV", FF_API, "4", "Hoạt hình & Anime M3U8")),
+            Map.entry("wasu", new MacCmsSourceSpec("Wasu (Review)", LZ_API, "35", "Giải thích & Tóm tắt phim M3U8")),
+            Map.entry("letv", new MacCmsSourceSpec("LeTV (Hành Động)", LZ_API, "6", "Phim hành động M3U8")),
+            Map.entry("aimanga", new MacCmsSourceSpec("AI Mạn Kịch", LZ_API, "52", "Truyện tranh động AI M3U8"))
+    );
+
+    private final CineMacProperties props;
+    private final AppLogService appLog;
+    private final ObjectMapper mapper;
+    private final HttpClient httpClient = HttpClient.newBuilder()
+            .followRedirects(HttpClient.Redirect.NORMAL)
+            .connectTimeout(Duration.ofSeconds(10))
+            .build();
+
+    private final Map<String, DownloadJob> downloadJobs = new ConcurrentHashMap<>();
+    private final ExecutorService jobManagerExecutor = Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "repo-dl-mgr");
+        t.setDaemon(true);
+        return t;
+    });
+
+    public MovieRepoService(CineMacProperties props, AppLogService appLog, ObjectMapper mapper) {
+        this.props = props;
+        this.appLog = appLog;
+        this.mapper = mapper;
+    }
+
+    public record MovieCard(
+            String source,
+            String id,
+            String name,
+            String originName,
+            String posterUrl,
+            String year,
+            String episodeCurrent,
+            String quality,
+            String url
+    ) {}
+
+    public record EpisodeItem(
+            int index,
+            String name,
+            String slug,
+            String url,
+            String embedUrl,
+            String type,
+            long durationSec,
+            boolean downloaded
+    ) {}
+
+    public record ServerGroup(String serverName, List<EpisodeItem> episodes) {}
+
+    public record MovieDetail(
+            String source,
+            String id,
+            String name,
+            String originName,
+            String posterUrl,
+            String year,
+            String episodeCurrent,
+            String episodeTotal,
+            String content,
+            String sourceUrl,
+            List<ServerGroup> servers
+    ) {}
+
+    public record EpisodeDownloadSpec(int index, String name, String url, String type) {}
+
+    public record BatchDownloadRequest(
+            String movieName,
+            String posterUrl,
+            String quality,
+            int threads,
+            boolean createSubfolder,
+            boolean skipExisting,
+            List<EpisodeDownloadSpec> episodes
+    ) {}
+
+    public static class DownloadJob {
+        private final String id;
+        private final String movieName;
+        private final String outputDir;
+        private final int totalEpisodes;
+        private volatile String status = "Đang chuẩn bị...";
+        private volatile int progress = 0;
+        private volatile int completedEpisodes = 0;
+        private volatile int failedEpisodes = 0;
+        private volatile boolean done = false;
+        private volatile boolean cancelled = false;
+        private final List<String> outputFiles = Collections.synchronizedList(new ArrayList<>());
+        private final List<String> logs = Collections.synchronizedList(new ArrayList<>());
+        private final Set<Process> activeProcesses = ConcurrentHashMap.newKeySet();
+        private final List<Future<?>> workerFutures = Collections.synchronizedList(new ArrayList<>());
+
+        public DownloadJob(String id, String movieName, String outputDir, int totalEpisodes) {
+            this.id = id;
+            this.movieName = movieName;
+            this.outputDir = outputDir;
+            this.totalEpisodes = totalEpisodes;
+        }
+
+        public String getId() { return id; }
+        public String getMovieName() { return movieName; }
+        public String getOutputDir() { return outputDir; }
+        public int getTotalEpisodes() { return totalEpisodes; }
+        public String getStatus() { return status; }
+        public int getProgress() { return progress; }
+        public int getCompletedEpisodes() { return completedEpisodes; }
+        public int getFailedEpisodes() { return failedEpisodes; }
+        public boolean isDone() { return done; }
+        public boolean isCancelled() { return cancelled; }
+        public List<String> getOutputFiles() { synchronized (outputFiles) { return new ArrayList<>(outputFiles); } }
+        public List<String> getLogs() { synchronized (logs) { return new ArrayList<>(logs); } }
+
+        void appendLog(String line) {
+            synchronized (logs) {
+                logs.add(line);
+                if (logs.size() > 150) logs.remove(0);
+            }
+        }
+    }
+
+    public Path khoPhimRoot() {
+        return Paths.get(props.getDataDir(), "kho_phim").toAbsolutePath().normalize();
+    }
+
+    public List<Map<String, String>> listAvailableSources() {
+        List<Map<String, String>> list = new ArrayList<>();
+        list.add(Map.of("id", "kkphim", "label", "🎬 KKPhim (Vietsub)", "group", "vn"));
+        list.add(Map.of("id", "nguonc", "label", "🎞 NguonC (33K+)", "group", "vn"));
+        list.add(Map.of("id", "ophim", "label", "🎥 OPhim HD", "group", "vn"));
+        list.add(Map.of("id", "bilibili", "label", "📺 Bilibili", "group", "video"));
+        list.add(Map.of("id", "douyin", "label", "🎵 Douyin Hợp Tập", "group", "video"));
+        list.add(Map.of("id", "youtube", "label", "▶ YouTube", "group", "video"));
+        list.add(Map.of("id", "acfun", "label", "🅰 AcFun", "group", "video"));
+        list.add(Map.of("id", "hongguo", "label", "🍎 Hồng Quả (Ngắn Tập)", "group", "cn"));
+        list.add(Map.of("id", "dramabox", "label", "📱 DramaBox", "group", "cn"));
+        list.add(Map.of("id", "aimanga", "label", "🤖 AI Mạn Kịch", "group", "cn"));
+        list.add(Map.of("id", "iqiyi", "label", "🟩 iQIYI", "group", "cn"));
+        list.add(Map.of("id", "tencent", "label", "🐧 Tencent", "group", "cn"));
+        list.add(Map.of("id", "youku", "label", "🔵 Youku", "group", "cn"));
+        list.add(Map.of("id", "mangotv", "label", "🥭 MangoTV", "group", "cn"));
+        list.add(Map.of("id", "sohu", "label", "🦊 Sohu", "group", "cn"));
+        list.add(Map.of("id", "m1905", "label", "🎥 1905 Điện Ảnh", "group", "cn"));
+        list.add(Map.of("id", "tudou", "label", "🥔 Tudou", "group", "cn"));
+        list.add(Map.of("id", "pptv", "label", "📺 PPTV", "group", "cn"));
+        list.add(Map.of("id", "wasu", "label", "✂ Wasu Review", "group", "cn"));
+        list.add(Map.of("id", "letv", "label", "🎬 LeTV", "group", "cn"));
+        list.add(Map.of("id", "lziapi", "label", "🌏 Kho TQ (260K+ M3U8)", "group", "cn"));
+        list.add(Map.of("id", "url", "label", "🔗 Dán Link Trực Tiếp", "group", "url"));
+        return list;
+    }
+
+    public List<Map<String, String>> listKkPhimCategories() throws Exception {
+        JsonNode root = getJson("https://phimapi.com/the-loai");
+        JsonNode items = root.path("data").path("items");
+        if (!items.isArray()) items = root.path("items");
+        List<Map<String, String>> list = new ArrayList<>();
+        if (items.isArray()) {
+            for (JsonNode n : items) {
+                String slug = n.path("slug").asText("");
+                String name = n.path("name").asText("");
+                if (!slug.isEmpty() && !name.isEmpty()) {
+                    list.add(Map.of("slug", slug, "name", name));
+                }
+            }
+        }
+        return list;
+    }
+
+    public Map<String, Object> browse(String source, String listType, String category,
+                                      String keyword, int page) throws Exception {
+        String src = source != null ? source.trim().toLowerCase(Locale.ROOT) : "kkphim";
+        int safePage = Math.max(1, page);
+        String kw = keyword != null ? keyword.trim() : "";
+
+        if (kw.startsWith("http://") || kw.startsWith("https://")) {
+            MovieDetail direct = inspectLinks(kw);
+            MovieCard card = new MovieCard(
+                    "url", kw, direct.name(), direct.originName(), direct.posterUrl(), direct.year(),
+                    direct.episodeTotal() + " tập", "HD", kw
+            );
+            return Map.of("source", src, "page", 1, "totalPages", 1, "items", List.of(card), "directDetail", direct);
+        }
+
+        if (MACCMS_SOURCES.containsKey(src)) {
+            MacCmsSourceSpec spec = MACCMS_SOURCES.get(src);
+            return browseMacCms(src, spec, kw, safePage);
+        }
+
+        return switch (src) {
+            case "ophim" -> browseKkPhim("ophim", listType, category, kw, safePage);
+            case "nguonc" -> browseNguonC(kw, safePage);
+            case "bilibili" -> browseBilibili(kw, safePage);
+            case "douyin" -> browseDouyin(kw, safePage);
+            case "youtube" -> browseYoutube(kw, safePage);
+            case "acfun" -> browseAcFun(kw, safePage);
+            default -> browseKkPhim("kkphim", listType, category, kw, safePage);
+        };
+    }
+
+    private Map<String, Object> browseKkPhim(String displaySource, String listType, String category,
+                                             String kw, int page) throws Exception {
+        String url;
+        boolean v1Wrapped;
+        if (!kw.isEmpty()) {
+            url = "https://phimapi.com/v1/api/tim-kiem?keyword="
+                    + URLEncoder.encode(kw, StandardCharsets.UTF_8)
+                    + "&page=" + page + "&limit=24";
+            v1Wrapped = true;
+        } else if (category != null && !category.isBlank()) {
+            url = "https://phimapi.com/v1/api/the-loai/"
+                    + URLEncoder.encode(category.trim(), StandardCharsets.UTF_8)
+                    + "?page=" + page + "&limit=24";
+            v1Wrapped = true;
+        } else if (listType != null && Set.of("phim-bo", "phim-le", "hoat-hinh", "tv-shows").contains(listType)) {
+            url = "https://phimapi.com/v1/api/danh-sach/" + listType + "?page=" + page + "&limit=24";
+            v1Wrapped = true;
+        } else {
+            url = "https://phimapi.com/danh-sach/phim-moi-cap-nhat?page=" + page;
+            v1Wrapped = false;
+        }
+
+        JsonNode root = getJson(url);
+        JsonNode data = v1Wrapped ? root.path("data") : root;
+        String cdn = data.path("APP_DOMAIN_CDN_IMAGE").asText("https://phimimg.com");
+        if (cdn.isBlank()) cdn = "https://phimimg.com";
+        if (cdn.endsWith("/")) cdn = cdn.substring(0, cdn.length() - 1);
+
+        JsonNode itemsNode = data.path("items");
+        List<MovieCard> items = new ArrayList<>();
+        if (itemsNode.isArray()) {
+            for (JsonNode n : itemsNode) {
+                String slug = n.path("slug").asText("");
+                if (slug.isEmpty()) continue;
+                String poster = normalizeImgUrl(n.path("poster_url").asText(""), cdn);
+                if (poster.isEmpty()) poster = normalizeImgUrl(n.path("thumb_url").asText(""), cdn);
+                String epCur = n.path("episode_current").asText("");
+                String qual = n.path("quality").asText("HD");
+                String yr = n.has("year") && !n.path("year").isNull() ? n.path("year").asText("") : "";
+                items.add(new MovieCard(
+                        displaySource,
+                        slug,
+                        n.path("name").asText(slug),
+                        n.path("origin_name").asText(""),
+                        poster,
+                        yr,
+                        epCur.isEmpty() ? "Full" : epCur,
+                        qual,
+                        "https://phimapi.com/phim/" + slug
+                ));
+            }
+        }
+        JsonNode pag = v1Wrapped ? data.path("params").path("pagination") : root.path("pagination");
+        int totalPages = Math.max(1, pag.path("totalPages").asInt(1));
+        return Map.of("source", displaySource, "page", page, "totalPages", totalPages, "items", items);
+    }
+
+    private Map<String, Object> browseNguonC(String kw, int page) throws Exception {
+        String url = !kw.isEmpty()
+                ? NGUONC_API + "/films/search?keyword=" + URLEncoder.encode(kw, StandardCharsets.UTF_8) + "&page=" + page
+                : NGUONC_API + "/films/phim-moi-cap-nhat?page=" + page;
+        JsonNode root = getJson(url);
+        JsonNode itemsNode = root.path("items");
+        List<MovieCard> items = new ArrayList<>();
+        if (itemsNode.isArray()) {
+            for (JsonNode n : itemsNode) {
+                String slug = n.path("slug").asText("");
+                if (slug.isEmpty()) continue;
+                String poster = n.path("poster_url").asText("");
+                if (poster.isBlank()) poster = n.path("thumb_url").asText("");
+                String epCur = n.path("current_episode").asText("");
+                String qual = n.path("quality").asText("HD");
+                String yr = n.path("year").asText("");
+                items.add(new MovieCard(
+                        "nguonc",
+                        slug,
+                        n.path("name").asText(slug),
+                        n.path("original_name").asText(""),
+                        poster,
+                        yr,
+                        epCur.isEmpty() ? "Full" : epCur,
+                        qual,
+                        NGUONC_API + "/film/" + slug
+                ));
+            }
+        }
+        int totalPages = Math.max(1, root.path("paginate").path("total_page").asInt(1));
+        return Map.of("source", "nguonc", "page", page, "totalPages", totalPages, "items", items);
+    }
+
+    private Map<String, Object> browseMacCms(String source, MacCmsSourceSpec spec, String kw, int page) throws Exception {
+        StringBuilder url = new StringBuilder(spec.apiBase()).append("?ac=detail&pg=").append(page);
+        if (!kw.isEmpty()) {
+            url.append("&wd=").append(URLEncoder.encode(kw, StandardCharsets.UTF_8));
+        } else if (spec.defaultTypeId() != null && !spec.defaultTypeId().isBlank()) {
+            url.append("&t=").append(spec.defaultTypeId());
+        }
+        JsonNode root = getJson(url.toString());
+        String hostPrefix = LZ_API.equals(spec.apiBase()) ? "lz:" : "ff:";
+        JsonNode list = root.path("list");
+        List<MovieCard> items = new ArrayList<>();
+        if (list.isArray()) {
+            for (JsonNode n : list) {
+                String vodId = n.path("vod_id").asText("");
+                if (vodId.isEmpty()) continue;
+                String remarks = n.path("vod_remarks").asText("");
+                String yr = n.path("vod_year").asText("");
+                items.add(new MovieCard(
+                        source,
+                        hostPrefix + vodId,
+                        n.path("vod_name").asText("Phim #" + vodId),
+                        n.path("vod_sub").asText(n.path("type_name").asText("")),
+                        n.path("vod_pic").asText(""),
+                        yr,
+                        remarks.isBlank() ? n.path("type_name").asText("Full") : remarks,
+                        "M3U8",
+                        spec.apiBase() + "?ac=detail&ids=" + vodId
+                ));
+            }
+        }
+        int totalPages = Math.max(1, root.path("pagecount").asInt(1));
+        return Map.of("source", source, "page", page, "totalPages", totalPages, "items", items);
+    }
+
+    private Map<String, Object> browseAcFun(String kw, int page) throws Exception {
+        List<MovieCard> items = new ArrayList<>();
+        Map<String, String> headers = Map.of("Referer", ACFUN_ORIGIN);
+        if (!kw.isEmpty()) {
+            String url = ACFUN_ORIGIN + "rest/pc-direct/search/video?keyword="
+                    + URLEncoder.encode(kw, StandardCharsets.UTF_8) + "&pCursor=" + page;
+            JsonNode root = getJson(url, headers);
+            JsonNode list = root.path("videoList");
+            if (list.isArray()) {
+                for (JsonNode n : list) {
+                    String acId = n.path("contentId").asText(n.path("dougaId").asText(""));
+                    if (acId.isEmpty()) continue;
+                    String videoUrl = ACFUN_ORIGIN + "v/ac" + acId;
+                    String title = n.path("title").asText("").replaceAll("<[^>]+>", "");
+                    long dur = n.path("playDuration").asLong(0);
+                    String durStr = dur > 0 ? formatDuration(dur > 86_400 ? dur / 1000 : dur) : "AcFun";
+                    items.add(new MovieCard(
+                            "acfun",
+                            videoUrl,
+                            title.isBlank() ? ("ac" + acId) : title,
+                            n.path("userName").asText(""),
+                            n.path("coverUrl").asText(""),
+                            "",
+                            durStr,
+                            "1080p",
+                            videoUrl
+                    ));
+                }
+            }
+            return Map.of("source", "acfun", "page", page, "totalPages", 10, "items", items);
+        }
+
+        String url = ACFUN_ORIGIN + "rest/pc-direct/rank/channel?channelId=&subChannelId=&rankLimit=24&rankPeriod=DAY";
+        JsonNode root = getJson(url, headers);
+        JsonNode list = root.path("rankList");
+        if (list.isArray()) {
+            for (JsonNode n : list) {
+                String acId = n.path("dougaId").asText(n.path("contentId").asText(""));
+                if (acId.isEmpty()) continue;
+                String videoUrl = ACFUN_ORIGIN + "v/ac" + acId;
+                long durMs = n.path("durationMillis").asLong(0);
+                String durStr = durMs > 0 ? formatDuration(durMs / 1000) : n.path("channelName").asText("AcFun");
+                items.add(new MovieCard(
+                        "acfun",
+                        videoUrl,
+                        n.path("title").asText("ac" + acId),
+                        n.path("userName").asText(""),
+                        n.path("coverUrl").asText(""),
+                        "",
+                        durStr,
+                        "1080p",
+                        videoUrl
+                ));
+            }
+        }
+        return Map.of("source", "acfun", "page", 1, "totalPages", 1, "items", items);
+    }
+
+    private Map<String, Object> browseBilibili(String kw, int page) throws Exception {
+        if (!kw.isEmpty()) {
+            return searchBilibiliApi("bilibili", kw, page);
+        }
+        String url = "https://api.bilibili.com/x/web-interface/popular?ps=24&pn=" + page;
+        JsonNode root = getJson(url, Map.of("Referer", "https://www.bilibili.com/", "Cookie", "buvid3=0"));
+        JsonNode list = root.path("data").path("list");
+        List<MovieCard> items = parseBilibiliList(list, "bilibili", false);
+        return Map.of("source", "bilibili", "page", page, "totalPages", 10, "items", items);
+    }
+
+    private Map<String, Object> browseDouyin(String kw, int page) throws Exception {
+        String q = kw.isEmpty() ? "抖音短剧 影视解说 合集" : ("抖音 " + kw);
+        try {
+            Map<String, Object> res = searchBilibiliApi("douyin", q, page);
+            @SuppressWarnings("unchecked")
+            List<MovieCard> list = (List<MovieCard>) res.get("items");
+            if (list != null && !list.isEmpty()) return res;
+        } catch (Exception ignored) {}
+        String url = "https://api.bilibili.com/x/web-interface/ranking/v2?rid=181&type=all";
+        JsonNode root = getJson(url, Map.of("Referer", "https://www.bilibili.com/", "Cookie", "buvid3=0"));
+        List<MovieCard> items = parseBilibiliList(root.path("data").path("list"), "douyin", false);
+        return Map.of("source", "douyin", "page", 1, "totalPages", 1, "items", items);
+    }
+
+    private Map<String, Object> searchBilibiliApi(String displaySource, String kw, int page) throws Exception {
+        String url = "https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword="
+                + URLEncoder.encode(kw, StandardCharsets.UTF_8) + "&page=" + page;
+        JsonNode root = getJson(url, Map.of("Referer", "https://www.bilibili.com/", "Cookie", "buvid3=0"));
+        JsonNode resArr = root.path("data").path("result");
+        List<MovieCard> items = parseBilibiliList(resArr, displaySource, true);
+        int totalPages = Math.max(1, Math.min(20, root.path("data").path("numPages").asInt(1)));
+        return Map.of("source", displaySource, "page", page, "totalPages", totalPages, "items", items);
+    }
+
+    private List<MovieCard> parseBilibiliList(JsonNode list, String displaySource, boolean isSearchResult) {
+        List<MovieCard> items = new ArrayList<>();
+        if (!list.isArray()) return items;
+        for (JsonNode n : list) {
+            String bvid = n.path("bvid").asText("");
+            if (bvid.isEmpty()) continue;
+            String pic = n.path("pic").asText("");
+            if (pic.startsWith("//")) pic = "https:" + pic;
+            String title = n.path("title").asText(bvid).replaceAll("<[^>]+>", "").trim();
+            String author = isSearchResult ? n.path("author").asText("") : n.path("owner").path("name").asText("");
+            String durStr;
+            if (isSearchResult) {
+                durStr = n.path("duration").asText("Video");
+            } else {
+                long dur = n.path("duration").asLong(0);
+                durStr = dur > 0 ? formatDuration(dur) : "Video";
+            }
+            String videoUrl = "https://www.bilibili.com/video/" + bvid;
+            items.add(new MovieCard(displaySource, videoUrl, title, author, pic, "", durStr, "1080p", videoUrl));
+        }
+        return items;
+    }
+
+    private Map<String, Object> browseYoutube(String kw, int page) throws Exception {
+        String query = kw.isEmpty() ? "phim trung quoc thuyet minh" : kw;
+        return ytDlpSearch("youtube", "ytsearch18:" + query);
+    }
+
+    private Map<String, Object> ytDlpSearch(String source, String searchExpr) throws Exception {
+        Path ytDlp = resolveYtDlp();
+        List<String> cmd = List.of(
+                ytDlp.toString(), "--flat-playlist", "--dump-single-json", "--no-warnings", searchExpr
+        );
+        String out = runCommandCapture(cmd, 30);
+        JsonNode root = mapper.readTree(out);
+        JsonNode entries = root.path("entries");
+        List<MovieCard> items = new ArrayList<>();
+        if (entries.isArray()) {
+            for (JsonNode e : entries) {
+                String id = e.path("id").asText("");
+                String url = e.path("url").asText("");
+                if (url.isEmpty() && !id.isEmpty() && "youtube".equals(source)) {
+                    url = "https://www.youtube.com/watch?v=" + id;
+                } else if (url.isEmpty() && !id.isEmpty() && ("bilibili".equals(source) || "douyin".equals(source))) {
+                    url = "https://www.bilibili.com/video/" + id;
+                }
+                if (url.isEmpty()) continue;
+                String thumb = e.path("thumbnail").asText("");
+                if (thumb.isEmpty() && e.path("thumbnails").isArray() && !e.path("thumbnails").isEmpty()) {
+                    thumb = e.path("thumbnails").get(0).path("url").asText("");
+                }
+                if (thumb.isEmpty() && "youtube".equals(source) && !id.isEmpty()) {
+                    thumb = "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg";
+                }
+                long dur = Math.round(e.path("duration").asDouble(0));
+                items.add(new MovieCard(
+                        source,
+                        url,
+                        e.path("title").asText(id),
+                        e.path("channel").asText(e.path("uploader").asText("")),
+                        thumb,
+                        "",
+                        dur > 0 ? formatDuration(dur) : "Video",
+                        "HD",
+                        url
+                ));
+            }
+        }
+        return Map.of("source", source, "page", 1, "totalPages", 1, "items", items);
+    }
+
+    public MovieDetail getDetail(String source, String idOrUrl) throws Exception {
+        String src = source != null ? source.trim().toLowerCase(Locale.ROOT) : "kkphim";
+        String target = idOrUrl != null ? idOrUrl.trim() : "";
+        if (target.isEmpty()) {
+            throw new IllegalArgumentException("Thiếu mã phim hoặc đường dẫn.");
+        }
+        if ("url".equals(src) || target.startsWith("http://") || target.startsWith("https://")) {
+            return inspectLinks(target);
+        }
+        if (target.startsWith("lz:") || target.startsWith("ff:")) {
+            boolean isFf = target.startsWith("ff:");
+            return getMacCmsDetail(src, isFf ? FF_API : LZ_API, target.substring(3));
+        }
+        if (MACCMS_SOURCES.containsKey(src)) {
+            return getMacCmsDetail(src, MACCMS_SOURCES.get(src).apiBase(), target);
+        }
+        if ("nguonc".equals(src)) {
+            return getNguonCDetail(target);
+        }
+        return getKkPhimDetail(src, target);
+    }
+
+    private MovieDetail getKkPhimDetail(String displaySource, String slug) throws Exception {
+        String cleanSlug = slug.replaceAll("^/+", "");
+        if (cleanSlug.contains("/phim/")) {
+            cleanSlug = cleanSlug.substring(cleanSlug.lastIndexOf("/phim/") + 6);
+        }
+        JsonNode root = getJson("https://phimapi.com/phim/" + URLEncoder.encode(cleanSlug, StandardCharsets.UTF_8));
+        if (!root.path("status").asBoolean(false) && root.path("movie").isMissingNode()) {
+            throw new NoSuchElementException("Không tìm thấy phim trên KKPhim: " + cleanSlug);
+        }
+        JsonNode mv = root.path("movie");
+        String name = mv.path("name").asText(cleanSlug);
+        String originName = mv.path("origin_name").asText("");
+        String poster = normalizeImgUrl(mv.path("poster_url").asText(""), "https://phimimg.com");
+        if (poster.isEmpty()) poster = normalizeImgUrl(mv.path("thumb_url").asText(""), "https://phimimg.com");
+        String year = mv.path("year").asText("");
+        String epCur = mv.path("episode_current").asText("");
+        String epTot = mv.path("episode_total").asText("");
+        String desc = mv.path("content").asText("").replaceAll("<[^>]+>", " ").replaceAll("\\s+", " ").trim();
+
+        Path movieFolder = khoPhimRoot().resolve(sanitizeFileName(name));
+        List<ServerGroup> servers = new ArrayList<>();
+        JsonNode epsArr = root.path("episodes");
+        if (epsArr.isArray()) {
+            for (JsonNode srv : epsArr) {
+                String srvName = srv.path("server_name").asText("Server #1");
+                List<EpisodeItem> epList = new ArrayList<>();
+                JsonNode dataArr = srv.path("server_data");
+                if (dataArr.isArray()) {
+                    int idx = 1;
+                    for (JsonNode ep : dataArr) {
+                        String epName = ep.path("name").asText("Tập " + idx);
+                        String epSlug = ep.path("slug").asText("tap-" + idx);
+                        String m3u8 = ep.path("link_m3u8").asText("");
+                        String embed = ep.path("link_embed").asText("");
+                        String chosen = !m3u8.isBlank() ? m3u8 : embed;
+                        String type = !m3u8.isBlank() ? "m3u8" : "ytdlp";
+                        boolean exists = isEpisodeDownloaded(movieFolder, epName, idx);
+                        epList.add(new EpisodeItem(idx, epName, epSlug, chosen, embed, type, 0, exists));
+                        idx++;
+                    }
+                }
+                if (!epList.isEmpty()) {
+                    servers.add(new ServerGroup(srvName, epList));
+                }
+            }
+        }
+        String srcOut = ("ophim".equals(displaySource)) ? "ophim" : "kkphim";
+        return new MovieDetail(
+                srcOut, cleanSlug, name, originName, poster, year, epCur, epTot, desc,
+                "https://kkphim.vip/phim/" + cleanSlug, servers
+        );
+    }
+
+    private MovieDetail getNguonCDetail(String slug) throws Exception {
+        String cleanSlug = slug.replaceAll("^/+", "");
+        JsonNode root = getJson(NGUONC_API + "/film/" + URLEncoder.encode(cleanSlug, StandardCharsets.UTF_8));
+        JsonNode mv = root.path("movie");
+        if (mv.isMissingNode() || mv.isNull()) {
+            throw new NoSuchElementException("Không tìm thấy phim trên NguonC: " + cleanSlug);
+        }
+        String name = mv.path("name").asText(cleanSlug);
+        String originName = mv.path("original_name").asText("");
+        String poster = mv.path("poster_url").asText("");
+        if (poster.isBlank()) poster = mv.path("thumb_url").asText("");
+        String year = mv.path("year").asText("");
+        String epCur = mv.path("current_episode").asText("");
+        String epTot = mv.path("total_episodes").asText("");
+        String desc = mv.path("description").asText("").replaceAll("<[^>]+>", " ").replaceAll("\\s+", " ").trim();
+
+        Path movieFolder = khoPhimRoot().resolve(sanitizeFileName(name));
+        List<ServerGroup> servers = new ArrayList<>();
+
+        // Try direct M3U8 mirror from KKPhim by slug first (for instant FFmpeg download)
+        try {
+            MovieDetail kkMirror = getKkPhimDetail("kkphim", cleanSlug);
+            for (ServerGroup sg : kkMirror.servers()) {
+                if (sg.episodes().stream().anyMatch(e -> "m3u8".equals(e.type()))) {
+                    servers.add(new ServerGroup("M3U8 Mirror · " + sg.serverName(), sg.episodes()));
+                }
+            }
+        } catch (Exception ignored) {}
+
+        JsonNode epsArr = mv.path("episodes");
+        if (epsArr.isArray()) {
+            for (JsonNode srv : epsArr) {
+                String srvName = srv.path("server_name").asText("NguonC #1");
+                List<EpisodeItem> epList = new ArrayList<>();
+                JsonNode itemsArr = srv.path("items");
+                if (itemsArr.isArray()) {
+                    int idx = 1;
+                    for (JsonNode ep : itemsArr) {
+                        String epName = ep.path("name").asText("Tập " + idx);
+                        String epSlug = ep.path("slug").asText("tap-" + idx);
+                        String m3u8 = ep.path("m3u8").asText("");
+                        String embed = ep.path("embed").asText("");
+                        String chosen = !m3u8.isBlank() ? m3u8 : embed;
+                        String type = !m3u8.isBlank() ? "m3u8" : "ytdlp";
+                        boolean exists = isEpisodeDownloaded(movieFolder, epName, idx);
+                        epList.add(new EpisodeItem(idx, epName, epSlug, chosen, embed, type, 0, exists));
+                        idx++;
+                    }
+                }
+                if (!epList.isEmpty()) {
+                    servers.add(new ServerGroup(srvName, epList));
+                }
+            }
+        }
+        return new MovieDetail(
+                "nguonc", cleanSlug, name, originName, poster, year, epCur, epTot, desc,
+                "https://phim.nguonc.com/phim/" + cleanSlug, servers
+        );
+    }
+
+    private MovieDetail getMacCmsDetail(String displaySource, String apiBase, String rawVodId) throws Exception {
+        String vodId = rawVodId.replaceFirst("^(lz|ff):", "");
+        JsonNode root = getJson(apiBase + "?ac=detail&ids=" + URLEncoder.encode(vodId, StandardCharsets.UTF_8));
+        JsonNode list = root.path("list");
+        if (!list.isArray() || list.isEmpty()) {
+            throw new NoSuchElementException("Không tìm thấy phim MacCMS #" + vodId);
+        }
+        JsonNode mv = list.get(0);
+        String name = mv.path("vod_name").asText("Phim #" + vodId);
+        String originName = mv.path("vod_sub").asText(mv.path("type_name").asText(""));
+        String poster = mv.path("vod_pic").asText("");
+        String year = mv.path("vod_year").asText("");
+        String remarks = mv.path("vod_remarks").asText("");
+        String epTot = mv.path("vod_total").asText("");
+        String desc = mv.path("vod_content").asText("").replaceAll("<[^>]+>", " ").replaceAll("\\s+", " ").trim();
+
+        Path movieFolder = khoPhimRoot().resolve(sanitizeFileName(name));
+        String[] playFroms = mv.path("vod_play_from").asText("").split("\\$\\$\\$", -1);
+        String[] playUrls = mv.path("vod_play_url").asText("").split("\\$\\$\\$", -1);
+        List<ServerGroup> m3u8Servers = new ArrayList<>();
+        List<ServerGroup> otherServers = new ArrayList<>();
+
+        for (int s = 0; s < playUrls.length; s++) {
+            String srvLabel = (s < playFroms.length && !playFroms[s].isBlank()) ? playFroms[s].trim() : ("Server #" + (s + 1));
+            String[] rawEps = playUrls[s].split("#");
+            List<EpisodeItem> epList = new ArrayList<>();
+            int idx = 1;
+            for (String rawEp : rawEps) {
+                String trimmed = rawEp.trim();
+                if (trimmed.isEmpty()) continue;
+                int dollar = trimmed.indexOf('$');
+                String epName = dollar > 0 ? trimmed.substring(0, dollar).trim() : ("Tập " + idx);
+                String epUrl = dollar >= 0 ? trimmed.substring(dollar + 1).trim() : trimmed;
+                if (!epUrl.startsWith("http")) continue;
+                boolean isDirect = isDirectStreamUrl(epUrl);
+                String type = epUrl.toLowerCase(Locale.ROOT).contains(".m3u8") ? "m3u8" : (isDirect ? "mp4" : "ytdlp");
+                boolean exists = isEpisodeDownloaded(movieFolder, epName, idx);
+                epList.add(new EpisodeItem(idx, epName, "tap-" + idx, epUrl, isDirect ? "" : epUrl, type, 0, exists));
+                idx++;
+            }
+            if (!epList.isEmpty()) {
+                boolean hasM3u8 = epList.stream().anyMatch(e -> "m3u8".equals(e.type()));
+                ServerGroup sg = new ServerGroup(srvLabel, epList);
+                if (hasM3u8) m3u8Servers.add(sg);
+                else otherServers.add(sg);
+            }
+        }
+        List<ServerGroup> servers = new ArrayList<>();
+        servers.addAll(m3u8Servers);
+        servers.addAll(otherServers);
+
+        if (epTot.isBlank() || "0".equals(epTot)) {
+            epTot = servers.isEmpty() ? "" : String.valueOf(servers.get(0).episodes().size());
+        }
+        String srcOut = displaySource != null && !displaySource.isBlank() ? displaySource : "lziapi";
+        return new MovieDetail(
+                srcOut, (LZ_API.equals(apiBase) ? "lz:" : "ff:") + vodId,
+                name, originName, poster, year, remarks, epTot, desc,
+                apiBase + "?ac=detail&ids=" + vodId, servers
+        );
+    }
+
+    public MovieDetail inspectLinks(String rawInput) throws Exception {
+        List<String> urls = Arrays.stream(rawInput.split("\\R+"))
+                .map(String::trim)
+                .filter(s -> s.startsWith("http://") || s.startsWith("https://"))
+                .toList();
+        if (urls.isEmpty()) {
+            throw new IllegalArgumentException("Hãy dán ít nhất 1 đường dẫn http/https hợp lệ.");
+        }
+
+        // Direct .m3u8 / .mp4 links (1 or multiple lines)
+        boolean allDirect = urls.stream().allMatch(MovieRepoService::isDirectStreamUrl);
+        if (allDirect) {
+            String title = "Video Trực Tiếp (" + urls.size() + " tập)";
+            Path movieFolder = khoPhimRoot().resolve(sanitizeFileName(title));
+            List<EpisodeItem> eps = new ArrayList<>();
+            for (int i = 0; i < urls.size(); i++) {
+                String u = urls.get(i);
+                String epName = "Tập " + String.format(Locale.ROOT, "%02d", i + 1);
+                String type = u.toLowerCase(Locale.ROOT).contains(".m3u8") ? "m3u8" : "mp4";
+                eps.add(new EpisodeItem(i + 1, epName, "tap-" + (i + 1), u, "", type, 0,
+                        isEpisodeDownloaded(movieFolder, epName, i + 1)));
+            }
+            return new MovieDetail("url", urls.get(0), title, "", "", "",
+                    urls.size() + " link", String.valueOf(urls.size()),
+                    "Danh sách luồng M3U8/MP4 trực tiếp", urls.get(0),
+                    List.of(new ServerGroup("Link Trực Tiếp", eps)));
+        }
+
+        // Single platform URL via yt-dlp --flat-playlist, with smart Webpage Title -> M3U8 fallback
+        if (urls.size() == 1) {
+            String singleUrl = urls.get(0);
+            try {
+                Path ytDlp = resolveYtDlp();
+                String json = runCommandCapture(List.of(
+                        ytDlp.toString(), "--flat-playlist", "--dump-single-json", "--no-warnings", singleUrl
+                ), 45);
+                JsonNode root = mapper.readTree(json);
+                String title = root.path("title").asText("Video Đa Nền Tảng");
+                String thumb = root.path("thumbnail").asText("");
+                if (thumb.isEmpty() && root.path("thumbnails").isArray() && !root.path("thumbnails").isEmpty()) {
+                    thumb = root.path("thumbnails").get(0).path("url").asText("");
+                }
+                Path movieFolder = khoPhimRoot().resolve(sanitizeFileName(title));
+                List<EpisodeItem> eps = new ArrayList<>();
+                JsonNode entries = root.path("entries");
+                if (entries.isArray() && !entries.isEmpty()) {
+                    int idx = 1;
+                    for (JsonNode e : entries) {
+                        String epTitle = e.path("title").asText("Tập " + idx);
+                        String epUrl = e.path("webpage_url").asText(e.path("url").asText(""));
+                        if (epUrl.isEmpty() && !e.path("id").asText("").isEmpty() && singleUrl.contains("youtube")) {
+                            epUrl = "https://www.youtube.com/watch?v=" + e.path("id").asText("");
+                        }
+                        if (epUrl.isEmpty()) continue;
+                        long dur = Math.round(e.path("duration").asDouble(0));
+                        eps.add(new EpisodeItem(idx, epTitle, "tap-" + idx, epUrl, "", "ytdlp", dur,
+                                isEpisodeDownloaded(movieFolder, epTitle, idx)));
+                        idx++;
+                    }
+                } else {
+                    String epUrl = root.path("webpage_url").asText(singleUrl);
+                    long dur = Math.round(root.path("duration").asDouble(0));
+                    eps.add(new EpisodeItem(1, title, "tap-1", epUrl, "", "ytdlp", dur,
+                            isEpisodeDownloaded(movieFolder, title, 1)));
+                }
+                return new MovieDetail(
+                        "url", singleUrl, title, root.path("uploader").asText(""), thumb, "",
+                        eps.size() + " tập/video", String.valueOf(eps.size()),
+                        root.path("description").asText(""), singleUrl,
+                        List.of(new ServerGroup("Nguồn Link Đa Nền Tảng (yt-dlp)", eps))
+                );
+            } catch (Exception ytEx) {
+                return fallbackResolveWebMovieUrl(singleUrl, ytEx);
+            }
+        }
+
+        // Multiple pasted platform URLs
+        String title = "Danh Sách Link (" + urls.size() + " video)";
+        Path movieFolder = khoPhimRoot().resolve(sanitizeFileName(title));
+        List<EpisodeItem> eps = new ArrayList<>();
+        for (int i = 0; i < urls.size(); i++) {
+            String u = urls.get(i);
+            String epName = "Video " + String.format(Locale.ROOT, "%02d", i + 1);
+            String type = isDirectStreamUrl(u) ? (u.toLowerCase(Locale.ROOT).contains(".m3u8") ? "m3u8" : "mp4") : "ytdlp";
+            eps.add(new EpisodeItem(i + 1, epName, "video-" + (i + 1), u, "", type, 0,
+                    isEpisodeDownloaded(movieFolder, epName, i + 1)));
+        }
+        return new MovieDetail("url", urls.get(0), title, "", "", "",
+                urls.size() + " video", String.valueOf(urls.size()),
+                "Tải hàng loạt nhiều link dán trực tiếp", urls.get(0),
+                List.of(new ServerGroup("Danh Sách Link", eps)));
+    }
+
+    private MovieDetail fallbackResolveWebMovieUrl(String singleUrl, Exception ytEx) throws Exception {
+        String html = "";
+        try {
+            html = getText(singleUrl, Map.of());
+        } catch (Exception ignored) {}
+
+        String extractedTitle = extractTitleFromWebHtml(html, singleUrl);
+        if (extractedTitle.isBlank()) {
+            throw ytEx;
+        }
+
+        List<String> queries = buildTitleSearchQueries(extractedTitle);
+        for (String q : queries) {
+            MovieDetail match = findStrongMacCmsMatch(LZ_API, q, extractedTitle);
+            if (match != null) return match;
+            match = findStrongMacCmsMatch(FF_API, q, extractedTitle);
+            if (match != null) return match;
+        }
+
+        // Secondary fallback: try KKPhim search by title
+        for (String q : queries) {
+            try {
+                Map<String, Object> kk = browseKkPhim("kkphim", "moi-cap-nhat", "", q, 1);
+                @SuppressWarnings("unchecked")
+                List<MovieCard> items = (List<MovieCard>) kk.get("items");
+                if (items != null) {
+                    for (MovieCard card : items) {
+                        if (isStrongTitleMatch(extractedTitle, card.name())
+                                || isStrongTitleMatch(extractedTitle, card.originName())) {
+                            return getKkPhimDetail("kkphim", card.id());
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+
+        String host = "";
+        try { host = URI.create(singleUrl).getHost(); } catch (Exception ignored) {}
+        throw new IllegalArgumentException(
+                "Đã đọc tên phim «" + extractedTitle + "» từ trang web"
+                        + (host != null && !host.isBlank() ? " (" + host + ")" : "")
+                        + ", nhưng kho M3U8 chưa có bản mirror của bộ này và yt-dlp chưa hỗ trợ tải trực tiếp từ trang này. "
+                        + "Hãy thử tìm theo tên ngắn hơn trong tab 🍎 Hồng Quả hoặc 🌏 Kho TQ.");
+    }
+
+    public static String extractTitleFromWebHtml(String html, String targetUrl) {
+        if (html == null || html.isBlank()) return "";
+        String decoded = html.replace("\\\"", "\"");
+
+        // 1. If URL specifies series_id=..., prioritize matching that exact series object
+        String seriesId = "";
+        if (targetUrl != null) {
+            Matcher idM = Pattern.compile("[?&]series_id=(\\d+)").matcher(targetUrl);
+            if (idM.find()) seriesId = idM.group(1);
+        }
+        if (!seriesId.isEmpty()) {
+            Matcher exactJson = Pattern.compile(
+                    "\"series_id\"\\s*:\\s*\"" + Pattern.quote(seriesId) + "\".{0,500}?\"series_(?:title|name)\"\\s*:\\s*\"([^\"]+)\"",
+                    Pattern.DOTALL
+            ).matcher(decoded);
+            if (exactJson.find()) {
+                return cleanExtractedTitle(exactJson.group(1));
+            }
+            Matcher exactAlt = Pattern.compile(
+                    Pattern.quote(seriesId) + ".{0,500}?alt=\"([^\"]{2,120})\"",
+                    Pattern.DOTALL
+            ).matcher(html);
+            if (exactAlt.find()) {
+                return cleanExtractedTitle(exactAlt.group(1));
+            }
+        }
+
+        // 2. og:title / meta title / series_title / HTML <title>
+        List<Pattern> patterns = List.of(
+                Pattern.compile("<meta[^>]+property=[\"']og:title[\"'][^>]+content=[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE),
+                Pattern.compile("\"series_(?:title|name)\"\\s*:\\s*\"([^\"]+)\""),
+                Pattern.compile("<title>(.*?)</title>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL)
+        );
+        for (Pattern p : patterns) {
+            Matcher m = p.matcher(decoded);
+            if (m.find()) {
+                String cand = cleanExtractedTitle(m.group(1));
+                if (!cand.isBlank()) return cand;
+            }
+        }
+        return "";
+    }
+
+    private static String cleanExtractedTitle(String raw) {
+        if (raw == null) return "";
+        String t = raw.replaceAll("<[^>]+>", " ")
+                .replace("&amp;", "&")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replaceAll("\\s+", " ")
+                .trim();
+        t = t.replaceAll("\\s*[-_|–]\\s*(红果短剧|腾讯视频|爱奇艺|优酷|芒果TV|哔哩哔哩|bilibili|AcFun|KKPhim|OPhim).*$", "").trim();
+        if (t.matches("^(红果短剧|首页|404|Error|Login|安全提示).*")) return "";
+        return t;
+    }
+
+    private static List<String> buildTitleSearchQueries(String title) {
+        LinkedHashSet<String> set = new LinkedHashSet<>();
+        set.add(title);
+        String noSeason = title.replaceAll("第[一二三四五六七八九十百0-9]+季$", "").trim();
+        if (!noSeason.isBlank()) set.add(noSeason);
+        String beforeColon = noSeason.split("[：:（(]", 2)[0].trim();
+        if (beforeColon.length() >= 2) set.add(beforeColon);
+        return new ArrayList<>(set);
+    }
+
+    private MovieDetail findStrongMacCmsMatch(String apiBase, String query, String targetTitle) {
+        try {
+            JsonNode root = getJson(apiBase + "?ac=detail&wd=" + URLEncoder.encode(query, StandardCharsets.UTF_8));
+            JsonNode list = root.path("list");
+            if (!list.isArray()) return null;
+            for (JsonNode n : list) {
+                String vodId = n.path("vod_id").asText("");
+                String vodName = n.path("vod_name").asText("");
+                String vodSub = n.path("vod_sub").asText("");
+                if (vodId.isEmpty()) continue;
+                if (isStrongTitleMatch(targetTitle, vodName) || isStrongTitleMatch(targetTitle, vodSub)) {
+                    MovieDetail d = getMacCmsDetail("url", apiBase, vodId);
+                    if (!d.servers().isEmpty()) return d;
+                }
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    public static boolean isStrongTitleMatch(String extractedTitle, String candidateTitle) {
+        String a = normalizeTitleForCompare(extractedTitle);
+        String b = normalizeTitleForCompare(candidateTitle);
+        if (a.length() < 2 || b.length() < 2) return false;
+        if (a.equals(b)) return true;
+        String baseA = a.replaceAll("第[一二三四五六七八九十百0-9]+季$", "");
+        String baseB = b.replaceAll("第[一二三四五六七八九十百0-9]+季$", "");
+        if (baseA.length() >= 3 && (b.contains(baseA) || a.contains(baseB) && baseB.length() >= 3)) {
+            return true;
+        }
+        return false;
+    }
+
+    private static String normalizeTitleForCompare(String s) {
+        if (s == null) return "";
+        return s.toLowerCase(Locale.ROOT)
+                .replaceAll("[\\s\\p{Punct}：:，,。！？!?.·・（）()《》【】「」\"'\\-]+", "")
+                .trim();
+    }
+
+    public DownloadJob startBatchDownload(BatchDownloadRequest req) throws Exception {
+        if (req == null || req.episodes() == null || req.episodes().isEmpty()) {
+            throw new IllegalArgumentException("Chưa chọn tập phim nào để tải.");
+        }
+        String cleanTitle = sanitizeFileName(
+                (req.movieName() != null && !req.movieName().isBlank()) ? req.movieName() : "Phim_Tai_Ve");
+        Path outDir = req.createSubfolder() ? khoPhimRoot().resolve(cleanTitle) : khoPhimRoot();
+        Files.createDirectories(outDir);
+
+        String jobId = "dl-" + UUID.randomUUID().toString().substring(0, 8);
+        DownloadJob job = new DownloadJob(jobId, cleanTitle, outDir.toString(), req.episodes().size());
+        downloadJobs.put(jobId, job);
+
+        int threads = Math.max(1, Math.min(6, req.threads() > 0 ? req.threads() : 3));
+        String quality = (req.quality() != null && !req.quality().isBlank()) ? req.quality() : "best";
+
+        jobManagerExecutor.submit(() -> runDownloadJob(job, req, outDir, quality, threads));
+        appLog.info("KhoPhim", "Bắt đầu tải bộ '" + cleanTitle + "' (" + req.episodes().size() + " tập, " + threads + " luồng)");
+        return job;
+    }
+
+    private void runDownloadJob(DownloadJob job, BatchDownloadRequest req, Path outDir, String quality, int threads) {
+        if (req.posterUrl() != null && !req.posterUrl().isBlank()) {
+            downloadPosterQuietly(req.posterUrl(), outDir.resolve("poster.jpg"));
+        }
+
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        AtomicInteger doneCount = new AtomicInteger(0);
+        AtomicInteger failCount = new AtomicInteger(0);
+        AtomicBoolean anyStarted = new AtomicBoolean(false);
+
+        try {
+            job.status = "Đang tải (" + threads + " luồng song song)...";
+            List<EpisodeDownloadSpec> eps = req.episodes();
+            for (int i = 0; i < eps.size(); i++) {
+                final EpisodeDownloadSpec spec = eps.get(i);
+                final int ord = i + 1;
+                Future<?> f = pool.submit(() -> {
+                    if (job.cancelled || Thread.currentThread().isInterrupted()) return;
+                    anyStarted.set(true);
+                    String fileStem = buildEpisodeFileStem(spec.name(), spec.index() > 0 ? spec.index() : ord);
+                    Path finalMp4 = outDir.resolve(fileStem + ".mp4");
+                    Path partMp4 = outDir.resolve(fileStem + ".part.mp4");
+                    try {
+                        if (req.skipExisting() && Files.isRegularFile(finalMp4) && Files.size(finalMp4) > 10_000L) {
+                            job.outputFiles.add(finalMp4.toString());
+                            job.appendLog("Bỏ qua (đã có): " + finalMp4.getFileName());
+                        } else {
+                            job.appendLog("Đang tải: " + finalMp4.getFileName());
+                            downloadSingleEpisode(job, spec, quality, partMp4, finalMp4);
+                            job.outputFiles.add(finalMp4.toString());
+                            long mb = Math.max(1, Files.size(finalMp4) / (1024 * 1024));
+                            job.appendLog("Xong (" + mb + " MB): " + finalMp4.getFileName());
+                            appLog.info("KhoPhim", "Tải xong: " + finalMp4.getFileName() + " (" + mb + " MB)");
+                        }
+                    } catch (Exception ex) {
+                        try { Files.deleteIfExists(partMp4); } catch (Exception ignored) {}
+                        if (!job.cancelled) {
+                            failCount.incrementAndGet();
+                            job.failedEpisodes = failCount.get();
+                            job.appendLog("Lỗi " + finalMp4.getFileName() + ": " + ex.getMessage());
+                            appLog.warn("KhoPhim", "Lỗi tải " + finalMp4.getFileName() + ": " + ex.getMessage());
+                        }
+                    } finally {
+                        int d = doneCount.incrementAndGet();
+                        job.completedEpisodes = d - failCount.get();
+                        job.progress = (int) Math.min(100, Math.round((d * 100.0) / Math.max(1, eps.size())));
+                    }
+                });
+                job.workerFutures.add(f);
+            }
+
+            pool.shutdown();
+            for (Future<?> f : job.workerFutures) {
+                try {
+                    f.get();
+                } catch (CancellationException | InterruptedException ignored) {
+                } catch (ExecutionException ignored) {}
+            }
+            if (job.cancelled) {
+                job.status = "Đã dừng theo yêu cầu";
+            } else if (job.failedEpisodes > 0 && job.completedEpisodes == 0) {
+                job.status = "Lỗi tải (" + job.failedEpisodes + " tập thất bại)";
+            } else if (job.failedEpisodes > 0) {
+                job.status = "Xong một phần (" + job.completedEpisodes + "/" + job.totalEpisodes + " tập)";
+            } else {
+                job.status = "Hoàn tất (" + job.completedEpisodes + "/" + job.totalEpisodes + " tập)";
+            }
+            job.progress = job.cancelled ? job.progress : 100;
+        } finally {
+            job.done = true;
+            pool.shutdownNow();
+        }
+    }
+
+    private void downloadSingleEpisode(DownloadJob job, EpisodeDownloadSpec spec, String quality,
+                                       Path partMp4, Path finalMp4) throws Exception {
+        String url = spec.url() != null ? spec.url().trim() : "";
+        if (url.isEmpty()) throw new IllegalArgumentException("Tập phim không có URL tải.");
+        Files.deleteIfExists(partMp4);
+
+        boolean useDirectFfmpeg = "m3u8".equalsIgnoreCase(spec.type()) || "mp4".equalsIgnoreCase(spec.type())
+                || isDirectStreamUrl(url);
+
+        if (useDirectFfmpeg) {
+            List<String> copyCmd = List.of(
+                    props.getFfmpegPath(), "-y",
+                    "-headers", "User-Agent: " + USER_AGENT + "\r\n",
+                    "-i", url,
+                    "-c", "copy", "-bsf:a", "aac_adtstoasc",
+                    "-movflags", "+faststart",
+                    partMp4.toString()
+            );
+            ProcessResult res = runTrackedProcess(job, copyCmd);
+            if (res.exitCode != 0 || !Files.exists(partMp4) || Files.size(partMp4) < 10_000L) {
+                if (job.cancelled) throw new InterruptedException("Đã dừng");
+                Files.deleteIfExists(partMp4);
+                List<String> fallbackCmd = List.of(
+                        props.getFfmpegPath(), "-y",
+                        "-headers", "User-Agent: " + USER_AGENT + "\r\n",
+                        "-i", url,
+                        "-c:v", "copy", "-c:a", "aac",
+                        "-movflags", "+faststart",
+                        partMp4.toString()
+                );
+                ProcessResult res2 = runTrackedProcess(job, fallbackCmd);
+                if (res2.exitCode != 0 || !Files.exists(partMp4) || Files.size(partMp4) < 10_000L) {
+                    throw new IllegalStateException("FFmpeg tải stream lỗi (mã " + res2.exitCode + ")");
+                }
+            }
+        } else {
+            Path ytDlp = resolveYtDlp();
+            String fmt = switch (quality) {
+                case "720" -> "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720]/best";
+                case "1080" -> "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080]/best";
+                default -> "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best";
+            };
+            Path ffmpegParent = Paths.get(props.getFfmpegPath()).toAbsolutePath().normalize().getParent();
+            List<String> cmd = new ArrayList<>(List.of(
+                    ytDlp.toString(),
+                    "--no-warnings", "--no-playlist",
+                    "-f", fmt,
+                    "--merge-output-format", "mp4",
+                    "-o", partMp4.toString()
+            ));
+            if (ffmpegParent != null && Files.isDirectory(ffmpegParent)) {
+                cmd.add("--ffmpeg-location");
+                cmd.add(ffmpegParent.toString());
+            }
+            cmd.add(url);
+            ProcessResult res = runTrackedProcess(job, cmd);
+            if (res.exitCode != 0 || !Files.exists(partMp4) || Files.size(partMp4) < 10_000L) {
+                throw new IllegalStateException("yt-dlp tải lỗi (mã " + res.exitCode + ")");
+            }
+        }
+
+        if (job.cancelled) throw new InterruptedException("Đã dừng");
+        Files.move(partMp4, finalMp4, StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    public List<DownloadJob> listDownloadJobs() {
+        List<DownloadJob> list = new ArrayList<>(downloadJobs.values());
+        list.sort(Comparator.comparing(DownloadJob::isDone));
+        return list;
+    }
+
+    public DownloadJob cancelDownloadJob(String id) {
+        DownloadJob job = downloadJobs.get(id);
+        if (job == null) throw new NoSuchElementException("Không tìm thấy tác vụ tải " + id);
+        job.cancelled = true;
+        job.status = "Đang dừng...";
+        for (Process p : job.activeProcesses) {
+            try { p.descendants().forEach(ProcessHandle::destroyForcibly); } catch (Exception ignored) {}
+            try { p.destroyForcibly(); } catch (Exception ignored) {}
+        }
+        synchronized (job.workerFutures) {
+            for (Future<?> f : job.workerFutures) f.cancel(true);
+        }
+        return job;
+    }
+
+    public List<Map<String, Object>> listDownloadedFiles() {
+        Path root = khoPhimRoot();
+        if (!Files.isDirectory(root)) return List.of();
+        List<Map<String, Object>> out = new ArrayList<>();
+        try (Stream<Path> walk = Files.walk(root, 3)) {
+            List<Path> files = walk
+                    .filter(Files::isRegularFile)
+                    .filter(p -> {
+                        String n = p.getFileName().toString().toLowerCase(Locale.ROOT);
+                        return n.endsWith(".mp4") && !n.endsWith(".part.mp4");
+                    })
+                    .sorted(Comparator.comparing((Path p) -> {
+                        try { return Files.getLastModifiedTime(p).toMillis(); } catch (Exception e) { return 0L; }
+                    }).reversed())
+                    .toList();
+            for (Path p : files) {
+                String rel = root.relativize(p).toString().replace("\\", "/");
+                String folder = p.getParent().equals(root) ? "(Thư mục gốc)" : p.getParent().getFileName().toString();
+                long size = Files.size(p);
+                out.add(Map.of(
+                        "name", p.getFileName().toString(),
+                        "folder", folder,
+                        "relativePath", rel,
+                        "path", p.toAbsolutePath().normalize().toString(),
+                        "sizeBytes", size,
+                        "sizeMb", Math.round((size / (1024.0 * 1024.0)) * 10.0) / 10.0
+                ));
+            }
+        } catch (IOException ignored) {}
+        return out;
+    }
+
+    public Path mergeEpisodes(List<String> paths, String outputName) throws Exception {
+        if (paths == null || paths.size() < 2) {
+            throw new IllegalArgumentException("Cần chọn ít nhất 2 video để ghép.");
+        }
+        Path root = khoPhimRoot();
+        List<Path> valid = new ArrayList<>();
+        for (String raw : paths) {
+            Path p = resolveSafeKhoPath(raw);
+            if (!Files.isRegularFile(p)) {
+                throw new NoSuchElementException("Không tìm thấy file: " + raw);
+            }
+            valid.add(p);
+        }
+        String stem = sanitizeFileName(
+                (outputName != null && !outputName.isBlank()) ? outputName : "Ghep_" + System.currentTimeMillis());
+        if (stem.toLowerCase(Locale.ROOT).endsWith(".mp4")) {
+            stem = stem.substring(0, stem.length() - 4);
+        }
+        Path outFile = root.resolve(stem + ".mp4");
+        Path listFile = Files.createTempFile("concat_", ".txt");
+        try {
+            StringBuilder sb = new StringBuilder();
+            for (Path p : valid) {
+                sb.append("file '").append(p.toAbsolutePath().toString().replace("'", "'\\''")).append("'\n");
+            }
+            Files.writeString(listFile, sb.toString(), StandardCharsets.UTF_8);
+
+            List<String> copyCmd = List.of(
+                    props.getFfmpegPath(), "-y",
+                    "-f", "concat", "-safe", "0", "-i", listFile.toString(),
+                    "-c", "copy", "-movflags", "+faststart", outFile.toString()
+            );
+            ProcessResult r = runProcessSimple(copyCmd);
+            if (r.exitCode != 0 || !Files.exists(outFile)) {
+                List<String> recodeCmd = List.of(
+                        props.getFfmpegPath(), "-y",
+                        "-f", "concat", "-safe", "0", "-i", listFile.toString(),
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast",
+                        "-c:a", "aac", "-movflags", "+faststart", outFile.toString()
+                );
+                ProcessResult r2 = runProcessSimple(recodeCmd);
+                if (r2.exitCode != 0 || !Files.exists(outFile)) {
+                    throw new IllegalStateException("FFmpeg ghép tập lỗi:\n" + r2.output);
+                }
+            }
+            appLog.info("KhoPhim", "Đã ghép " + valid.size() + " tập -> " + outFile.getFileName());
+            return outFile;
+        } finally {
+            Files.deleteIfExists(listFile);
+        }
+    }
+
+    public int deleteDownloadedFiles(List<String> paths) throws IOException {
+        if (paths == null || paths.isEmpty()) return 0;
+        int deleted = 0;
+        Path root = khoPhimRoot();
+        for (String raw : paths) {
+            Path p = resolveSafeKhoPath(raw);
+            if (Files.isRegularFile(p) && Files.deleteIfExists(p)) {
+                deleted++;
+                Path parent = p.getParent();
+                if (parent != null && !parent.equals(root) && parent.startsWith(root)) {
+                    try (Stream<Path> s = Files.list(parent)) {
+                        List<Path> left = s.toList();
+                        if (left.isEmpty() || (left.size() == 1 && left.get(0).getFileName().toString().equals("poster.jpg"))) {
+                            for (Path rem : left) Files.deleteIfExists(rem);
+                            Files.deleteIfExists(parent);
+                        }
+                    } catch (Exception ignored) {}
+                }
+            }
+        }
+        return deleted;
+    }
+
+    public List<Path> resolveSafeKhoPaths(List<String> rawPaths) {
+        if (rawPaths == null) return List.of();
+        List<Path> out = new ArrayList<>();
+        for (String r : rawPaths) {
+            Path p = resolveSafeKhoPath(r);
+            if (Files.isRegularFile(p)) out.add(p);
+        }
+        return out;
+    }
+
+    public Path resolveSafeKhoPath(String rawPath) {
+        if (rawPath == null || rawPath.isBlank()) {
+            throw new IllegalArgumentException("Đường dẫn rỗng.");
+        }
+        Path root = khoPhimRoot();
+        Path cand = Paths.get(rawPath.trim());
+        Path resolved = cand.isAbsolute() ? cand.normalize() : root.resolve(cand).normalize();
+        if (!resolved.startsWith(root)) {
+            throw new IllegalArgumentException("Đường dẫn nằm ngoài thư mục kho_phim.");
+        }
+        return resolved;
+    }
+
+    public record PosterPayload(byte[] bytes, String contentType) {}
+
+    public PosterPayload fetchPoster(String imageUrl) throws Exception {
+        if (imageUrl == null || (!imageUrl.startsWith("https://") && !imageUrl.startsWith("http://"))) {
+            throw new IllegalArgumentException("URL ảnh không hợp lệ.");
+        }
+        HttpRequest.Builder rb = HttpRequest.newBuilder(URI.create(imageUrl))
+                .header("User-Agent", USER_AGENT)
+                .timeout(Duration.ofSeconds(10))
+                .GET();
+        if (imageUrl.contains("hdslb.com") || imageUrl.contains("bilibili.com")) {
+            rb.header("Referer", "https://www.bilibili.com/");
+        }
+        HttpResponse<byte[]> resp = httpClient.send(rb.build(), HttpResponse.BodyHandlers.ofByteArray());
+        if (resp.statusCode() >= 400 || resp.body() == null || resp.body().length == 0) {
+            throw new NoSuchElementException("Không tải được ảnh bìa (" + resp.statusCode() + ")");
+        }
+        String ct = resp.headers().firstValue("Content-Type").orElse("image/jpeg");
+        return new PosterPayload(resp.body(), ct);
+    }
+
+    private Path resolveYtDlp() {
+        List<String> candidates = new ArrayList<>();
+        if (props.getYtDlpPath() != null && !props.getYtDlpPath().isBlank()) {
+            candidates.add(props.getYtDlpPath().trim());
+        }
+        candidates.add(Paths.get(props.getDataDir(), "tools", "yt-dlp.exe").toString());
+        candidates.add("./du_lieu/tools/yt-dlp.exe");
+        candidates.add("D:/Project/vieneu-java17-standalone/tools/yt-dlp.exe");
+        for (String c : candidates) {
+            try {
+                Path p = Paths.get(c).toAbsolutePath().normalize();
+                if (Files.isRegularFile(p)) return p;
+            } catch (Exception ignored) {}
+        }
+        return Paths.get("yt-dlp");
+    }
+
+    private JsonNode getJson(String url) throws Exception {
+        return getJson(url, Map.of());
+    }
+
+    private JsonNode getJson(String url, Map<String, String> headers) throws Exception {
+        Map<String, String> allHdr = new LinkedHashMap<>(headers);
+        allHdr.putIfAbsent("Accept", "application/json");
+        return mapper.readTree(getText(url, allHdr));
+    }
+
+    private String getText(String url, Map<String, String> headers) throws Exception {
+        HttpRequest.Builder rb = HttpRequest.newBuilder(URI.create(url))
+                .header("User-Agent", USER_AGENT)
+                .timeout(Duration.ofSeconds(15))
+                .GET();
+        headers.forEach(rb::header);
+        HttpResponse<String> resp = httpClient.send(rb.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        if (resp.statusCode() >= 400) {
+            throw new IllegalStateException("API nguồn phim trả HTTP " + resp.statusCode() + " cho " + url);
+        }
+        return resp.body();
+    }
+
+    private void downloadPosterQuietly(String url, Path dest) {
+        try {
+            if (Files.isRegularFile(dest)) return;
+            PosterPayload p = fetchPoster(url);
+            if (p.bytes().length > 200) {
+                Files.write(dest, p.bytes());
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private record ProcessResult(int exitCode, String output) {}
+
+    private ProcessResult runTrackedProcess(DownloadJob job, List<String> cmd) throws IOException, InterruptedException {
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        job.activeProcesses.add(p);
+        try {
+            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            int code = p.waitFor();
+            return new ProcessResult(code, out);
+        } finally {
+            job.activeProcesses.remove(p);
+        }
+    }
+
+    private ProcessResult runProcessSimple(List<String> cmd) throws IOException, InterruptedException {
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        return new ProcessResult(p.waitFor(), out);
+    }
+
+    private String runCommandCapture(List<String> cmd, int timeoutSec) throws Exception {
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        CompletableFuture<String> outFut = CompletableFuture.supplyAsync(() -> {
+            try {
+                return new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            } catch (IOException e) {
+                return "";
+            }
+        });
+        boolean ok = p.waitFor(timeoutSec, TimeUnit.SECONDS);
+        if (!ok) {
+            p.destroyForcibly();
+            throw new IllegalStateException("Lệnh phân tích link hết thời gian (" + timeoutSec + "s).");
+        }
+        String out = outFut.get(5, TimeUnit.SECONDS);
+        if (p.exitValue() != 0) {
+            throw new IllegalStateException("Không phân tích được link (mã " + p.exitValue() + "): " + out);
+        }
+        return out;
+    }
+
+    private static boolean isDirectStreamUrl(String url) {
+        String lower = url.toLowerCase(Locale.ROOT);
+        return lower.contains(".m3u8") || lower.endsWith(".mp4") || lower.contains(".mp4?");
+    }
+
+    private static String normalizeImgUrl(String raw, String cdnBase) {
+        if (raw == null || raw.isBlank()) return "";
+        String t = raw.trim();
+        if (t.startsWith("http://") || t.startsWith("https://")) return t;
+        if (t.startsWith("//")) return "https:" + t;
+        if (t.startsWith("/")) return cdnBase + t;
+        return cdnBase + "/" + t;
+    }
+
+    private static boolean isEpisodeDownloaded(Path movieFolder, String epName, int index) {
+        String stem = buildEpisodeFileStem(epName, index);
+        Path f = movieFolder.resolve(stem + ".mp4");
+        try {
+            return Files.isRegularFile(f) && Files.size(f) > 100_000L;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    public static String buildEpisodeFileStem(String epName, int index) {
+        String safe = sanitizeFileName(epName);
+        if (safe.isBlank() || safe.matches("^\\d+$")) {
+            return String.format(Locale.ROOT, "Tap_%02d", Math.max(1, index));
+        }
+        if (safe.matches("(?i)^t[aạậ][p][_\\s-]?\\d+$")) {
+            String digits = safe.replaceAll("\\D+", "");
+            if (!digits.isEmpty()) {
+                return String.format(Locale.ROOT, "Tap_%02d", Integer.parseInt(digits));
+            }
+        }
+        return String.format(Locale.ROOT, "%02d_%s", Math.max(1, index), safe);
+    }
+
+    public static String sanitizeFileName(String raw) {
+        if (raw == null || raw.isBlank()) return "video";
+        String s = raw.replaceAll("[<>:\"/\\\\|?*\\p{Cntrl}]+", "_")
+                .replaceAll("\\s+", " ")
+                .trim()
+                .replaceAll("^\\.+|\\.+$", "");
+        if (s.length() > 80) s = s.substring(0, 80).trim();
+        return s.isEmpty() ? "video" : s;
+    }
+
+    private static String formatDuration(long sec) {
+        long h = sec / 3600;
+        long m = (sec % 3600) / 60;
+        long s = sec % 60;
+        return h > 0
+                ? String.format(Locale.ROOT, "%d:%02d:%02d", h, m, s)
+                : String.format(Locale.ROOT, "%02d:%02d", m, s);
+    }
+}

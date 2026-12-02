@@ -436,6 +436,52 @@ public class StudioController {
         return job;
     }
 
+    public List<VideoJob> enqueueExternalVideos(List<Path> files) throws IOException {
+        Path phimDir = Paths.get(props.getDataDir(), "phim").toAbsolutePath().normalize();
+        Files.createDirectories(phimDir);
+        Path repoRoot = Paths.get(props.getDataDir(), "kho_phim").toAbsolutePath().normalize();
+
+        List<String> expectedKeys = new ArrayList<>();
+        for (Path src : files) {
+            if (src == null || !Files.isRegularFile(src)) continue;
+            Path normSrc = src.toAbsolutePath().normalize();
+            String baseName = normSrc.getFileName().toString();
+            String targetName = baseName;
+            if (normSrc.startsWith(repoRoot) && normSrc.getParent() != null && !normSrc.getParent().equals(repoRoot)) {
+                String folder = normSrc.getParent().getFileName().toString();
+                if (!baseName.startsWith(folder)) {
+                    targetName = folder + " - " + baseName;
+                }
+            }
+            if (targetName.length() > 140) {
+                targetName = targetName.substring(0, 130) + ".mp4";
+            }
+            Path dest = phimDir.resolve(targetName).normalize();
+            if (!Files.exists(dest)) {
+                try {
+                    Files.createLink(dest, normSrc);
+                } catch (Exception e) {
+                    Files.copy(normSrc, dest, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                }
+            }
+            String key = normalizePathKey(dest.toString());
+            dismissedPaths.remove(key);
+            expectedKeys.add(key);
+        }
+        saveDismissedPaths();
+        scanLocalVideos();
+
+        List<VideoJob> added = new ArrayList<>();
+        synchronized (jobs) {
+            for (VideoJob j : jobs.values()) {
+                if (expectedKeys.contains(normalizePathKey(j.getInputPath()))) {
+                    added.add(j);
+                }
+            }
+        }
+        return added;
+    }
+
     private void scanLocalVideos() {
         Path phimDir = Paths.get(props.getDataDir(), "phim").toAbsolutePath().normalize();
         if (!Files.isDirectory(phimDir)) {

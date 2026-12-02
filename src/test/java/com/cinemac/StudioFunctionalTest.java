@@ -47,6 +47,9 @@ class StudioFunctionalTest {
     @Autowired
     private TestRestTemplate rest;
 
+    @org.springframework.boot.test.web.server.LocalServerPort
+    private int localPort;
+
     @Autowired
     private CineMacProperties props;
 
@@ -836,6 +839,162 @@ class StudioFunctionalTest {
         } finally {
             rest.postForEntity("/api/settings", new StudioSettings(), StudioSettings.class);
         }
+    }
+
+    @Test
+    void movieRepoBrowseInspectBatchDownloadMergeAndPushWork(@TempDir Path workDir) throws Exception {
+        // 0. Sources registry + multi-source live checks (Hongguo/MacCMS, NguonC, AcFun, OPhim) + HTML title extractor
+        ResponseEntity<List> sourcesRes = rest.getForEntity("/api/repo/sources", List.class);
+        assertEquals(HttpStatus.OK, sourcesRes.getStatusCode());
+        assertNotNull(sourcesRes.getBody());
+        assertTrue(sourcesRes.getBody().size() >= 20, "Should expose all 20+ Movie Repo sources");
+
+        String fakeHongguoHtml = "{\"series_id\":\"7711747072818416665\",\"episode_cnt\":171,\"series_title\":\"废土黑作坊：从造一级弹开始第二季\"}";
+        assertEquals("废土黑作坊：从造一级弹开始第二季",
+                com.cinemac.service.MovieRepoService.extractTitleFromWebHtml(
+                        fakeHongguoHtml, "https://hongguoduanju.com/detail?series_id=7711747072818416665"));
+        assertTrue(com.cinemac.service.MovieRepoService.isStrongTitleMatch(
+                "废土黑作坊：从造一级弹开始第二季", "废土黑作坊：从造一级弹开始"));
+        assertFalse(com.cinemac.service.MovieRepoService.isStrongTitleMatch(
+                "废土黑作坊：从造一级弹开始第二季", "废土天灾，我觉醒采集术"));
+
+        // Hongguo (MacCMS lziapi t=46) browse + M3U8 detail
+        ResponseEntity<Map> hgRes = rest.getForEntity("/api/repo/browse?source=hongguo&page=1", Map.class);
+        assertEquals(HttpStatus.OK, hgRes.getStatusCode());
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> hgItems = (List<Map<String, Object>>) hgRes.getBody().get("items");
+        assertFalse(hgItems.isEmpty(), "Hongguo browse should return items");
+        ResponseEntity<Map> hgDet = rest.getForEntity(
+                "/api/repo/detail?source=hongguo&id=" + hgItems.get(0).get("id"), Map.class);
+        assertEquals(HttpStatus.OK, hgDet.getStatusCode());
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> hgServers = (List<Map<String, Object>>) hgDet.getBody().get("servers");
+        assertFalse(hgServers.isEmpty(), "Hongguo detail should contain M3U8 server");
+
+        // NguonC browse + detail
+        ResponseEntity<Map> ncRes = rest.getForEntity("/api/repo/browse?source=nguonc&page=1", Map.class);
+        assertEquals(HttpStatus.OK, ncRes.getStatusCode());
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> ncItems = (List<Map<String, Object>>) ncRes.getBody().get("items");
+        assertFalse(ncItems.isEmpty(), "NguonC browse should return items");
+        ResponseEntity<Map> ncDet = rest.getForEntity(
+                "/api/repo/detail?source=nguonc&id=" + ncItems.get(0).get("id"), Map.class);
+        assertEquals(HttpStatus.OK, ncDet.getStatusCode());
+
+        // AcFun rank browse & Douyin curated Bilibili browse
+        ResponseEntity<Map> acRes = rest.getForEntity("/api/repo/browse?source=acfun&page=1", Map.class);
+        assertEquals(HttpStatus.OK, acRes.getStatusCode());
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> acItems = (List<Map<String, Object>>) acRes.getBody().get("items");
+        assertFalse(acItems.isEmpty(), "AcFun rank browse should return items");
+
+        ResponseEntity<Map> dyRes = rest.getForEntity("/api/repo/browse?source=douyin&page=1", Map.class);
+        assertEquals(HttpStatus.OK, dyRes.getStatusCode());
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> dyItems = (List<Map<String, Object>>) dyRes.getBody().get("items");
+        assertFalse(dyItems.isEmpty(), "Douyin browse should return items");
+        assertFalse(String.valueOf(dyItems.get(0).get("posterUrl")).isEmpty(), "Douyin items should include cover image");
+
+        // 1. Live KKPhim categories + browse + detail
+        ResponseEntity<List> catsRes = rest.getForEntity("/api/repo/categories", List.class);
+        assertEquals(HttpStatus.OK, catsRes.getStatusCode());
+        assertNotNull(catsRes.getBody());
+        assertFalse(catsRes.getBody().isEmpty(), "KKPhim categories should load");
+
+        ResponseEntity<Map> browseRes = rest.getForEntity("/api/repo/browse?source=kkphim&page=1", Map.class);
+        assertEquals(HttpStatus.OK, browseRes.getStatusCode());
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> items = (List<Map<String, Object>>) browseRes.getBody().get("items");
+        assertNotNull(items);
+        assertFalse(items.isEmpty(), "KKPhim page 1 items should not be empty");
+
+        String firstSlug = String.valueOf(items.get(0).get("id"));
+        ResponseEntity<Map> detailRes = rest.getForEntity("/api/repo/detail?source=kkphim&id=" + firstSlug, Map.class);
+        assertEquals(HttpStatus.OK, detailRes.getStatusCode());
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> servers = (List<Map<String, Object>>) detailRes.getBody().get("servers");
+        assertNotNull(servers);
+        assertFalse(servers.isEmpty(), "Movie detail should contain at least 1 server");
+
+        // 2. Direct multi-link .m3u8 inspection
+        ResponseEntity<Map> inspectRes = rest.postForEntity("/api/repo/inspect-links",
+                Map.of("links", "https://example.com/a/index.m3u8\nhttps://example.com/b/index.m3u8"), Map.class);
+        assertEquals(HttpStatus.OK, inspectRes.getStatusCode());
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> inspectServers = (List<Map<String, Object>>) inspectRes.getBody().get("servers");
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> inspectEps = (List<Map<String, Object>>) inspectServers.get(0).get("episodes");
+        assertEquals(2, inspectEps.size());
+
+        // 3. Batch download 2 MP4 episodes (>50KB each) via local HTTP stream, push to queue, merge, delete
+        Path epSrc1 = workDir.resolve("ep_src1.mp4");
+        Path epSrc2 = workDir.resolve("ep_src2.mp4");
+        runFfmpeg("-f", "lavfi", "-i", "testsrc=size=640x360:rate=15:d=3",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", epSrc1.toString());
+        runFfmpeg("-f", "lavfi", "-i", "testsrc=size=640x360:rate=15:d=3",
+                "-f", "lavfi", "-i", "sine=frequency=550:duration=3",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", epSrc2.toString());
+        VideoJob j1 = uploadJob(epSrc1, null);
+        VideoJob j2 = uploadJob(epSrc2, null);
+        String stream1 = "http://127.0.0.1:" + localPort + "/api/jobs/" + j1.getId() + "/video";
+        String stream2 = "http://127.0.0.1:" + localPort + "/api/jobs/" + j2.getId() + "/video";
+
+        ResponseEntity<Map> dlRes = rest.postForEntity("/api/repo/download", Map.of(
+                "movieName", "Bo Phim Test",
+                "posterUrl", "",
+                "quality", "best",
+                "threads", 2,
+                "createSubfolder", true,
+                "skipExisting", true,
+                "episodes", List.of(
+                        Map.of("index", 1, "name", "Tập 01", "url", stream1, "type", "mp4"),
+                        Map.of("index", 2, "name", "Tập 02", "url", stream2, "type", "mp4")
+                )
+        ), Map.class);
+        assertEquals(HttpStatus.OK, dlRes.getStatusCode());
+        String dlId = String.valueOf(dlRes.getBody().get("id"));
+
+        Map finalDl = null;
+        long deadline = System.currentTimeMillis() + 60_000L;
+        while (System.currentTimeMillis() < deadline) {
+            ResponseEntity<List> listDl = rest.getForEntity("/api/repo/downloads", List.class);
+            for (Object o : listDl.getBody()) {
+                Map m = (Map) o;
+                if (dlId.equals(m.get("id")) && Boolean.TRUE.equals(m.get("done"))) {
+                    finalDl = m;
+                    break;
+                }
+            }
+            if (finalDl != null) break;
+            Thread.sleep(300);
+        }
+        assertNotNull(finalDl, "Batch download should complete");
+        assertEquals(2, ((Number) finalDl.get("completedEpisodes")).intValue(), String.valueOf(finalDl.get("logs")));
+        @SuppressWarnings("unchecked")
+        List<String> outFiles = (List<String>) finalDl.get("outputFiles");
+        assertEquals(2, outFiles.size());
+
+        // Push to studio queue
+        ResponseEntity<VideoJob[]> pushedRes = rest.postForEntity("/api/repo/push-to-queue",
+                Map.of("paths", List.of(outFiles.get(0))), VideoJob[].class);
+        assertEquals(HttpStatus.OK, pushedRes.getStatusCode());
+        assertEquals(1, pushedRes.getBody().length);
+
+        // Merge 2 episodes & push merged MP4 to queue
+        ResponseEntity<Map> mergeRes = rest.postForEntity("/api/repo/merge",
+                Map.of("paths", outFiles, "outputName", "Bo_Phim_Test_Full", "pushToQueue", true), Map.class);
+        assertEquals(HttpStatus.OK, mergeRes.getStatusCode());
+        Path mergedPath = Path.of(String.valueOf(mergeRes.getBody().get("outputPath")));
+        assertTrue(Files.exists(mergedPath));
+        assertHasStreams(mergedPath, true, true);
+
+        // Delete downloaded & merged files
+        List<String> toDel = new java.util.ArrayList<>(outFiles);
+        toDel.add(mergedPath.toString());
+        ResponseEntity<Map> delRes = rest.postForEntity("/api/repo/files/delete", Map.of("paths", toDel), Map.class);
+        assertEquals(HttpStatus.OK, delRes.getStatusCode());
+        assertEquals(3, ((Number) delRes.getBody().get("deleted")).intValue());
     }
 
     private Map uploadAsset(String kind, Path file) {

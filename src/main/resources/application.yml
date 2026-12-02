@@ -18,4 +18,5 @@ cinemac:
   whisper-default-model: large-v3-turbo
   piper-cmd: ./du_lieu/piper_venv/Scripts/piper.exe
   piper-model-dir: ./du_lieu/giong_piper
+  yt-dlp-path: ./du_lieu/tools/yt-dlp.exe
   aistudio-url: https://aistudio.google.com/prompts/new_chat
