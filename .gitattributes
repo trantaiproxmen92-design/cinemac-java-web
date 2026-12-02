@@ -1,0 +1,2 @@
+du_lieu/models/*.bin filter=lfs diff=lfs merge=lfs -text
+du_lieu/giong_piper/*.onnx filter=lfs diff=lfs merge=lfs -text

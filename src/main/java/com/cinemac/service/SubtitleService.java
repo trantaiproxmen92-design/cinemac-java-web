@@ -45,56 +45,84 @@ public class SubtitleService {
 
     public List<SubtitleSegment> extractSubtitles(String jobId, Path videoPath, StudioSettings settings,
                                                   java.util.function.Consumer<String> log) throws Exception {
-        Path cacheFile = Paths.get(props.getDataDir(), "bo_dem", jobId + ".json");
+        return extractSubtitles(jobId, videoPath, settings, false, log);
+    }
+
+    public List<SubtitleSegment> extractSubtitles(String jobId, Path videoPath, StudioSettings settings,
+                                                  boolean forceReextract,
+                                                  java.util.function.Consumer<String> log) throws Exception {
+        String mode = settings.getSubtitleMode() != null ? settings.getSubtitleMode() : "auto";
+        if ("srt_only".equals(mode) || "srt_translated".equals(mode)) {
+            throw new IllegalStateException("Chế độ " + mode + " yêu cầu đính kèm tệp .srt vào video trước khi chạy.");
+        }
+        String modelTag = "rapid_ocr".equals(mode)
+                ? "ocr"
+                : WhisperInProcessService.sanitizeModelName(settings.getWhisperModel());
+        Path cacheFile = Paths.get(props.getDataDir(), "bo_dem", jobId + "_" + mode + "_" + modelTag + "_v2.json");
         Files.createDirectories(cacheFile.getParent());
-        if (Files.exists(cacheFile)) {
-            String msg = "Đã tìm thấy cache phụ đề trong bo_dem/" + jobId + ".json";
-            log.accept(msg);
-            appLog.info("Subtitle", msg);
-            return mapper.readValue(cacheFile.toFile(), new TypeReference<>() {});
+        if (!forceReextract && Files.exists(cacheFile)) {
+            List<SubtitleSegment> cached = mapper.readValue(cacheFile.toFile(), new TypeReference<>() {});
+            if (cached != null && !cached.isEmpty()) {
+                String msg = "Đã tìm thấy cache phụ đề trong bo_dem/" + cacheFile.getFileName();
+                log.accept(msg);
+                appLog.info("Subtitle", msg);
+                return cached;
+            }
         }
 
-        String mode = settings.getSubtitleMode() != null ? settings.getSubtitleMode() : "auto";
         Path tempDir = Paths.get(props.getDataDir(), "tam", jobId);
         Files.createDirectories(tempDir);
 
         if ("rapid_ocr".equals(mode)) {
             List<SubtitleSegment> ocrSegs = rapidOcrService.extractHardsub(jobId, videoPath, settings, log);
-            mapper.writeValue(cacheFile.toFile(), ocrSegs);
+            if (!ocrSegs.isEmpty()) {
+                mapper.writeValue(cacheFile.toFile(), ocrSegs);
+            }
             return ocrSegs;
         }
 
         if ("auto".equals(mode)) {
             Path softSrt = tempDir.resolve("softsub.srt");
-            if (hasSubtitleStream(videoPath)) {
+            if (hasStream(videoPath, "s")) {
                 log.accept("Phát hiện phụ đề mềm, đang tách bằng FFmpeg...");
                 runProcess(List.of(props.getFfmpegPath(), "-y", "-i", videoPath.toString(), "-map", "0:s:0", softSrt.toString()));
                 if (Files.exists(softSrt) && Files.size(softSrt) > 0) {
                     List<SubtitleSegment> segs = parseSrt(Files.readString(softSrt, StandardCharsets.UTF_8));
-                    mapper.writeValue(cacheFile.toFile(), segs);
-                    return segs;
+                    if (!segs.isEmpty()) {
+                        mapper.writeValue(cacheFile.toFile(), segs);
+                        return segs;
+                    }
                 }
             }
         }
 
-        // In-process Whisper JNI (zero PATH)
-        String wavMsg = "Đang tách âm thanh 16kHz WAV để nhận dạng giọng nói bằng Whisper JNI...";
+        if (!hasStream(videoPath, "a")) {
+            throw new IllegalStateException("Video không có luồng âm thanh để nhận dạng Whisper. Hãy chọn chế độ RapidOCR (Hardsub) hoặc đính kèm file .srt.");
+        }
+
+        // In-process Whisper JNI (zero PATH) with speech-band denoising pre-filter
+        String wavMsg = "Đang tách & lọc nhiễu âm thanh 16kHz WAV để nhận dạng Whisper JNI...";
         log.accept(wavMsg);
         appLog.info("Subtitle", wavMsg);
         Path wavPath = tempDir.resolve("audio_16k.wav");
         runProcess(List.of(
                 props.getFfmpegPath(), "-y", "-i", videoPath.toString(),
-                "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", wavPath.toString()
+                "-vn", "-af", "highpass=f=85,lowpass=f=7600,afftdn=nf=-25",
+                "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", wavPath.toString()
         ));
 
         List<SubtitleSegment> segs = whisperService.transcribe(wavPath, settings, log);
-        mapper.writeValue(cacheFile.toFile(), segs);
+        if (!segs.isEmpty()) {
+            mapper.writeValue(cacheFile.toFile(), segs);
+        }
         return segs;
     }
 
     public List<SubtitleSegment> parseSrt(String srtContent) {
         List<SubtitleSegment> result = new ArrayList<>();
-        String[] blocks = srtContent.replace("\r\n", "\n").split("\n\n+");
+        if (srtContent == null || srtContent.isBlank()) return result;
+        String normalized = srtContent.replace("\uFEFF", "").replace("\r\n", "\n").replace("\r", "\n");
+        String[] blocks = normalized.split("\n\\s*\n+");
         int idx = 1;
         for (String block : blocks) {
             String[] lines = block.trim().split("\n");
@@ -125,11 +153,21 @@ public class SubtitleService {
     }
 
     public String toSrt(List<SubtitleSegment> segments, boolean useTranslated) {
+        return toSrt(segments, useTranslated, false);
+    }
+
+    public String toSrt(List<SubtitleSegment> segments, boolean useTranslated, boolean keepRoleTags) {
         StringBuilder sb = new StringBuilder();
         int i = 1;
         for (SubtitleSegment s : segments) {
             String txt = useTranslated && s.getTranslated() != null && !s.getTranslated().isBlank()
                     ? s.getTranslated() : s.getChu();
+            if (keepRoleTags && s.getRole() != null && !s.getRole().isBlank()
+                    && !"Narrator".equalsIgnoreCase(s.getRole())) {
+                String g = (s.getGender() != null && !s.getGender().isBlank())
+                        ? ("M".equalsIgnoreCase(s.getGender()) ? " | Nam" : " | Nữ") : "";
+                txt = "[NV: " + s.getRole() + g + "] " + txt;
+            }
             sb.append(i++).append("\n")
               .append(formatSrtTime(s.getBd())).append(" --> ").append(formatSrtTime(s.getKt())).append("\n")
               .append(txt).append("\n\n");
@@ -137,11 +175,11 @@ public class SubtitleService {
         return sb.toString();
     }
 
-    private boolean hasSubtitleStream(Path videoPath) {
+    private boolean hasStream(Path videoPath, String streamType) {
         try {
             String out = runProcess(List.of(
                     props.getFfprobePath(), "-v", "quiet",
-                    "-print_format", "json", "-show_streams", "-select_streams", "s",
+                    "-print_format", "json", "-show_streams", "-select_streams", streamType,
                     videoPath.toString()
             ));
             JsonNode root = mapper.readTree(out);

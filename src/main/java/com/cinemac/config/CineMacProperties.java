@@ -12,7 +12,8 @@ public class CineMacProperties {
     private String whisperModelBaseUrl = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
     private boolean whisperPreload = true;
     private String whisperDefaultModel = "small";
-    private String piperCmd = "piper";
+    private String piperCmd = "./du_lieu/piper_venv/Scripts/piper.exe";
+    private String piperModelDir = "./du_lieu/giong_piper";
     private String aistudioUrl = "https://aistudio.google.com/prompts/new_chat";
 
     public String getDataDir() { return dataDir; }
@@ -33,6 +34,8 @@ public class CineMacProperties {
     public void setWhisperDefaultModel(String whisperDefaultModel) { this.whisperDefaultModel = whisperDefaultModel; }
     public String getPiperCmd() { return piperCmd; }
     public void setPiperCmd(String piperCmd) { this.piperCmd = piperCmd; }
+    public String getPiperModelDir() { return piperModelDir; }
+    public void setPiperModelDir(String piperModelDir) { this.piperModelDir = piperModelDir; }
     public String getAistudioUrl() { return aistudioUrl; }
     public void setAistudioUrl(String aistudioUrl) { this.aistudioUrl = aistudioUrl; }
 }

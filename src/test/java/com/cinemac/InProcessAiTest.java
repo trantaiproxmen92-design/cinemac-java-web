@@ -2,6 +2,7 @@ package com.cinemac;
 
 import com.cinemac.config.CineMacProperties;
 import com.cinemac.model.StudioSettings;
+import com.cinemac.model.SubtitleSegment;
 import com.cinemac.service.AppLogService;
 import com.cinemac.service.RapidOcrService;
 import com.cinemac.service.VoiceoverService;
@@ -109,5 +110,64 @@ class InProcessAiTest {
         byte[] audio = tts.synthesizePreview("Xin chào, đây là giọng đọc thử nghiệm.", settings);
         assertNotNull(audio);
         assertTrue(audio.length > 1000, "Expected MP3 audio bytes > 1000, got: " + audio.length);
+    }
+
+    @Test
+    void adaptiveVadValleySplitAndPostProcessingWork() {
+        int sr = 16000;
+        int totalSec = 35;
+        float[] samples = new float[sr * totalSec];
+        // Constant noisy floor ~0.025 (rain/music), higher than old fixed 0.012 threshold
+        for (int i = 0; i < samples.length; i++) {
+            samples[i] = (float) (0.025 * Math.sin(2 * Math.PI * 120 * i / (double) sr));
+        }
+        // Dialogue burst 1: 4s - 18s
+        for (int i = 4 * sr; i < 18 * sr; i++) {
+            samples[i] += (float) (0.22 * Math.sin(2 * Math.PI * 440 * i / (double) sr));
+        }
+        // Quiet valley at 18s - 20.5s (floor only ~0.025, vs speech ~0.22)
+        // Dialogue burst 2: 20.5s - 34s
+        for (int i = (int) (20.5 * sr); i < 34 * sr; i++) {
+            samples[i] += (float) (0.22 * Math.sin(2 * Math.PI * 520 * i / (double) sr));
+        }
+
+        double[] frameRms = WhisperInProcessService.computeFrameRms(samples);
+        double th = WhisperInProcessService.computeAdaptiveThreshold(frameRms);
+        assertTrue(th > 0.018 && th <= 0.035, "Adaptive threshold should adapt above 0.025 noise floor, got: " + th);
+
+        List<WhisperInProcessService.SpeechChunk> chunks = WhisperInProcessService.detectSpeechChunks(samples, true);
+        assertTrue(chunks.size() >= 2, "Expected VAD to split across the 18-20.5s quiet valley, got " + chunks.size());
+
+        // Test post-processing: hallucination filter + leading noise trim + punctuation/valley split
+        float[] segAudio = new float[10 * sr];
+        for (int i = 0; i < 4 * sr; i++) {
+            segAudio[i] = 0.005f;
+        }
+        // Speech clause 1: 4.0s - 6.3s
+        for (int i = 4 * sr; i < (int) (6.3 * sr); i++) {
+            segAudio[i] = (float) (0.20 * Math.sin(2 * Math.PI * 400 * i / (double) sr));
+        }
+        // Quiet pause: 6.3s - 6.8s
+        for (int i = (int) (6.3 * sr); i < (int) (6.8 * sr); i++) {
+            segAudio[i] = 0.004f;
+        }
+        // Speech clause 2: 6.8s - 9.0s
+        for (int i = (int) (6.8 * sr); i < 9 * sr; i++) {
+            segAudio[i] = (float) (0.20 * Math.sin(2 * Math.PI * 400 * i / (double) sr));
+        }
+        double[] segRms = WhisperInProcessService.computeFrameRms(segAudio);
+        double segTh = WhisperInProcessService.computeAdaptiveThreshold(segRms);
+
+        List<SubtitleSegment> raw = List.of(
+                new SubtitleSegment(1, 0.0, 10.0, "叶先生，您来晚了。顾星晚半年前就出狱了。"),
+                new SubtitleSegment(2, 10.0, 12.0, "请不吝点赞订阅转发打赏！")
+        );
+        List<SubtitleSegment> processed = WhisperInProcessService.postProcessSegments(raw, segRms, segTh);
+        assertEquals(2, processed.size(), "Hallucination dropped & 2 sentences split around pause");
+        assertTrue(processed.get(0).getBd() > 3.5, "Leading silence should be trimmed cleanly, got bd=" + processed.get(0).getBd());
+        assertEquals("叶先生，您来晚了。", processed.get(0).getChu());
+        assertEquals("顾星晚半年前就出狱了。", processed.get(1).getChu());
+        assertTrue(processed.get(0).getKt() >= 6.0 && processed.get(0).getKt() <= 7.1,
+                "Split should snap near the 6.5s valley, got kt=" + processed.get(0).getKt());
     }
 }

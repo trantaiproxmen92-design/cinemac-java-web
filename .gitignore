@@ -4,11 +4,9 @@ target/
 *.war
 *.ear
 
-# Runtime data inside du_lieu/ (exclude 576MB Gmail cookies & 465MB Whisper model > GitHub 100MB limit)
+# Runtime data inside du_lieu/ (exclude Gmail cookies, videos, venv, temp caches; Whisper & Piper models tracked via Git LFS)
 du_lieu/chrome_ai/*
 !du_lieu/chrome_ai/.gitkeep
-du_lieu/models/*
-!du_lieu/models/.gitkeep
 du_lieu/bo_dem/*
 !du_lieu/bo_dem/.gitkeep
 du_lieu/phim/*
@@ -17,8 +15,9 @@ du_lieu/tam/*
 !du_lieu/tam/.gitkeep
 du_lieu/xuat/*
 !du_lieu/xuat/.gitkeep
-*.bin
-*.onnx
+du_lieu/tai_nguyen/*
+!du_lieu/tai_nguyen/.gitkeep
+du_lieu/piper_venv/
 *.mp4
 *.mkv
 *.avi

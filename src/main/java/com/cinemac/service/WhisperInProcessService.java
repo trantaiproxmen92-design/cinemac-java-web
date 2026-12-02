@@ -6,6 +6,7 @@ import com.cinemac.model.SubtitleSegment;
 import io.github.givimad.whisperjni.WhisperContext;
 import io.github.givimad.whisperjni.WhisperFullParams;
 import io.github.givimad.whisperjni.WhisperJNI;
+import io.github.givimad.whisperjni.WhisperSamplingStrategy;
 import jakarta.annotation.PreDestroy;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
@@ -39,10 +40,20 @@ public class WhisperInProcessService {
 
     private static final int SAMPLE_RATE = 16000;
     private static final int VAD_FRAME_SAMPLES = 480; // 30ms at 16kHz
-    private static final float VAD_RMS_THRESHOLD = 0.012f;
-    private static final int VAD_PAD_FRAMES = 10;     // 300ms
-    private static final int VAD_BRIDGE_FRAMES = 16;  // ~480ms
-    private static final int MAX_CHUNK_SAMPLES = 30 * SAMPLE_RATE;
+    private static final int VAD_PAD_FRAMES = 6;      // 180ms
+    private static final int VAD_BRIDGE_FRAMES = 14;  // ~420ms
+    private static final int TARGET_CHUNK_SAMPLES = 22 * SAMPLE_RATE;
+    private static final int MIN_SPLIT_SAMPLES = 12 * SAMPLE_RATE;
+    private static final int MAX_CHUNK_SAMPLES = 26 * SAMPLE_RATE;
+    private static final List<String> SUPPORTED_MODELS = List.of(
+            "large-v3-turbo-q5_0", "large-v3-turbo", "medium-q5_0", "medium", "small", "base", "tiny"
+    );
+    private static final List<String> HALLUCINATION_PHRASES = List.of(
+            "请不吝点赞", "订阅", "转发", "打赏", "明镜与点点", "字幕由", "amara.org",
+            "thank you for watching", "thanks for watching", "subtitles by", "mbc 뉴스",
+            "请订阅", "由amara", "字幕制作", "索兰娅", "字幕by", "黑派出现剧场",
+            "yoyo television", "television series exclusive"
+    );
 
     private final CineMacProperties props;
     private final AppLogService appLog;
@@ -52,10 +63,12 @@ public class WhisperInProcessService {
             .build();
 
     private final Object lock = new Object();
+    private final Map<String, Object> downloadLocks = new java.util.concurrent.ConcurrentHashMap<>();
     private volatile boolean libraryLoaded = false;
     private WhisperJNI whisper;
     private volatile String loadedModelName;
     private volatile boolean loadingInRam = false;
+    private volatile String downloadingModel;
     private WhisperContext cachedContext;
 
     public WhisperInProcessService(CineMacProperties props, AppLogService appLog) {
@@ -102,13 +115,15 @@ public class WhisperInProcessService {
             return List.of();
         }
 
-        List<SpeechChunk> chunks = detectSpeechChunks(samples, settings.isVadEnabled());
-        String vadMsg = String.format(Locale.ROOT, "Whisper JNI (%s): %d phân đoạn thoại (VAD=%s)",
-                modelName, chunks.size(), settings.isVadEnabled() ? "Bật" : "Tắt");
+        double[] frameRms = computeFrameRms(samples);
+        double adaptiveThold = computeAdaptiveThreshold(frameRms);
+        List<SpeechChunk> chunks = detectSpeechChunks(samples, frameRms, adaptiveThold, settings.isVadEnabled());
+        String vadMsg = String.format(Locale.ROOT, "Whisper JNI (%s | Greedy2): %d phân đoạn thoại (VAD=%s, ngưỡng=%.4f)",
+                modelName, chunks.size(), settings.isVadEnabled() ? "Thích nghi" : "Tắt", adaptiveThold);
         log.accept(vadMsg);
         appLog.info("Whisper", vadMsg);
 
-        List<SubtitleSegment> segments = new ArrayList<>();
+        List<SubtitleSegment> rawSegments = new ArrayList<>();
         int index = 1;
 
         synchronized (lock) {
@@ -135,7 +150,7 @@ public class WhisperInProcessService {
                     if (kt <= bd) {
                         kt = bd + 0.5;
                     }
-                    segments.add(new SubtitleSegment(index++, bd, kt, text));
+                    rawSegments.add(new SubtitleSegment(index++, bd, kt, text));
                 }
 
                 if ((c + 1) % 5 == 0 || c == chunks.size() - 1) {
@@ -145,14 +160,13 @@ public class WhisperInProcessService {
                 }
             }
         }
-        return segments;
+        return postProcessSegments(rawSegments, frameRms, adaptiveThold);
     }
 
     public Map<String, Object> getModelStatus() {
         Path dir = Paths.get(props.getWhisperModelDir());
-        List<String> supported = List.of("tiny", "base", "small", "medium");
         Map<String, Boolean> downloaded = new LinkedHashMap<>();
-        for (String m : supported) {
+        for (String m : SUPPORTED_MODELS) {
             Path f = dir.resolve("ggml-" + m + ".bin");
             downloaded.put(m, Files.exists(f));
         }
@@ -160,6 +174,7 @@ public class WhisperInProcessService {
         result.put("modelDir", dir.toAbsolutePath().toString());
         result.put("loadingInRam", loadingInRam);
         result.put("loadedInRam", loadedModelName);
+        result.put("downloadingModel", downloadingModel);
         result.put("downloaded", downloaded);
         return result;
     }
@@ -204,68 +219,111 @@ public class WhisperInProcessService {
     }
 
     private Path ensureModelAvailable(String modelName, Consumer<String> log) throws Exception {
-        Path dir = Paths.get(props.getWhisperModelDir());
-        Files.createDirectories(dir);
-        String fileName = "ggml-" + modelName + ".bin";
-        Path target = dir.resolve(fileName);
-        if (Files.exists(target) && Files.size(target) > 1_000_000L) {
-            return target;
-        }
+        Object dlLock = downloadLocks.computeIfAbsent(modelName, k -> new Object());
+        synchronized (dlLock) {
+            Path dir = Paths.get(props.getWhisperModelDir());
+            Files.createDirectories(dir);
+            String fileName = "ggml-" + modelName + ".bin";
+            Path target = dir.resolve(fileName);
+            if (Files.exists(target) && Files.size(target) > 1_000_000L) {
+                return target;
+            }
 
-        String baseUrl = props.getWhisperModelBaseUrl().replaceAll("/+$", "");
-        String url = baseUrl + "/" + fileName;
-        log.accept("Chưa có model " + fileName + ", đang tải tự động từ HuggingFace...");
+            downloadingModel = modelName;
+            try {
+                String baseUrl = props.getWhisperModelBaseUrl().replaceAll("/+$", "");
+                String url = baseUrl + "/" + fileName;
+                log.accept("Chưa có model " + fileName + ", đang tải tự động từ HuggingFace...");
 
-        Path tmp = dir.resolve(fileName + ".tmp");
-        HttpRequest req = HttpRequest.newBuilder(URI.create(url))
-                .timeout(Duration.ofMinutes(15))
-                .GET()
-                .build();
+                Path tmp = dir.resolve(fileName + ".tmp");
+                HttpRequest req = HttpRequest.newBuilder(URI.create(url))
+                        .timeout(Duration.ofMinutes(15))
+                        .GET()
+                        .build();
 
-        HttpResponse<InputStream> res = httpClient.send(req, HttpResponse.BodyHandlers.ofInputStream());
-        if (res.statusCode() >= 400) {
-            throw new IllegalStateException("Không tải được model " + fileName + " (HTTP " + res.statusCode() + ")");
-        }
-
-        long totalBytes = res.headers().firstValueAsLong("Content-Length").orElse(-1L);
-        long downloaded = 0;
-        long nextReportAt = 10 * 1024 * 1024L;
-
-        try (InputStream in = res.body(); OutputStream out = Files.newOutputStream(tmp)) {
-            byte[] buf = new byte[65536];
-            int n;
-            while ((n = in.read(buf)) != -1) {
-                out.write(buf, 0, n);
-                downloaded += n;
-                if (downloaded >= nextReportAt) {
-                    String msg = totalBytes > 0
-                            ? String.format(Locale.ROOT, "Đang tải %s: %.1f / %.1f MB (%.0f%%)",
-                                    fileName, downloaded / 1048576.0, totalBytes / 1048576.0, (downloaded * 100.0) / totalBytes)
-                            : String.format(Locale.ROOT, "Đang tải %s: %.1f MB", fileName, downloaded / 1048576.0);
-                    log.accept(msg);
-                    nextReportAt += 10 * 1024 * 1024L;
+                HttpResponse<InputStream> res = httpClient.send(req, HttpResponse.BodyHandlers.ofInputStream());
+                if (res.statusCode() >= 400) {
+                    throw new IllegalStateException("Không tải được model " + fileName + " (HTTP " + res.statusCode() + ")");
                 }
+
+                long totalBytes = res.headers().firstValueAsLong("Content-Length").orElse(-1L);
+                long downloaded = 0;
+                long nextReportAt = 10 * 1024 * 1024L;
+
+                try (InputStream in = res.body(); OutputStream out = Files.newOutputStream(tmp)) {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        out.write(buf, 0, n);
+                        downloaded += n;
+                        if (downloaded >= nextReportAt) {
+                            String msg = totalBytes > 0
+                                    ? String.format(Locale.ROOT, "Đang tải %s: %.1f / %.1f MB (%.0f%%)",
+                                            fileName, downloaded / 1048576.0, totalBytes / 1048576.0, (downloaded * 100.0) / totalBytes)
+                                    : String.format(Locale.ROOT, "Đang tải %s: %.1f MB", fileName, downloaded / 1048576.0);
+                            log.accept(msg);
+                            nextReportAt += 10 * 1024 * 1024L;
+                        }
+                    }
+                }
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+                log.accept("Đã tải xong model " + fileName);
+                return target;
+            } finally {
+                downloadingModel = null;
             }
         }
-        Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
-        log.accept("Đã tải xong model " + fileName);
-        return target;
     }
 
     private WhisperFullParams buildParams(StudioSettings settings) {
-        WhisperFullParams params = new WhisperFullParams();
+        WhisperFullParams params = new WhisperFullParams(WhisperSamplingStrategy.GREEDY);
         String lang = settings.getSourceLang();
         params.language = (lang == null || lang.isBlank() || "auto".equalsIgnoreCase(lang)) ? null : lang;
         params.translate = false;
-        params.nThreads = Math.max(2, Runtime.getRuntime().availableProcessors() / 2);
+        params.nThreads = Math.max(2, Math.min(8, Runtime.getRuntime().availableProcessors() - 2));
+        params.greedyBestOf = 2;
         params.noContext = true;
+        params.temperature = 0.0f;
+        params.temperatureInc = 0.2f;
+        params.entropyThold = 2.4f;
+        params.logprobThold = -1.0f;
         params.suppressBlank = true;
         params.suppressNonSpeechTokens = true;
         params.noSpeechThold = 0.6f;
+        params.initialPrompt = buildInitialPrompt(settings);
         params.printProgress = false;
         params.printRealtime = false;
         params.printTimestamps = false;
         return params;
+    }
+
+    private static String buildInitialPrompt(StudioSettings settings) {
+        String lang = settings != null && settings.getSourceLang() != null
+                ? settings.getSourceLang().toLowerCase(Locale.ROOT).trim() : "zh";
+        String base = switch (lang) {
+            case "zh" -> "以下是普通话电影对白，请使用简体中文并加上标点符号。";
+            case "ja" -> "以下は日本語の映画のセリフです。句読点を正確に付けてください。";
+            case "ko" -> "다음은 한국어 영화 대사입니다. 문장 부호를 정확하게 표기해 주세요.";
+            case "vi" -> "Đây là lời thoại phim tiếng Việt có đầy đủ dấu câu.";
+            default -> "This is natural movie dialogue with proper punctuation.";
+        };
+        if (settings != null && settings.getGlossary() != null && !settings.getGlossary().isBlank()) {
+            List<String> terms = new ArrayList<>();
+            for (String line : settings.getGlossary().split("[\\r\\n;]+")) {
+                String trimmed = line.trim();
+                if (trimmed.isEmpty()) continue;
+                int eq = trimmed.indexOf('=');
+                String term = eq > 0 ? trimmed.substring(0, eq).trim() : trimmed;
+                if (!term.isEmpty()) {
+                    terms.add(term);
+                    if (terms.size() >= 10) break;
+                }
+            }
+            if (!terms.isEmpty() && "zh".equals(lang)) {
+                return base + " 专有名词：" + String.join("、", terms) + "。";
+            }
+        }
+        return base;
     }
 
     /**
@@ -310,17 +368,10 @@ public class WhisperInProcessService {
         return samples;
     }
 
-    /**
-     * Energy-based VAD pre-segmentation so silent/music-only stretches are skipped.
-     */
-    public static List<SpeechChunk> detectSpeechChunks(float[] samples, boolean vadEnabled) {
-        if (samples.length == 0) return List.of();
-        if (!vadEnabled) {
-            return splitByMaxLength(0, samples.length);
-        }
-
+    public static double[] computeFrameRms(float[] samples) {
+        if (samples == null || samples.length == 0) return new double[0];
         int totalFrames = (int) Math.ceil(samples.length / (double) VAD_FRAME_SAMPLES);
-        boolean[] active = new boolean[totalFrames];
+        double[] frameRms = new double[totalFrames];
         for (int f = 0; f < totalFrames; f++) {
             int s = f * VAD_FRAME_SAMPLES;
             int e = Math.min(samples.length, s + VAD_FRAME_SAMPLES);
@@ -328,11 +379,63 @@ public class WhisperInProcessService {
             for (int i = s; i < e; i++) {
                 sumSq += samples[i] * samples[i];
             }
-            double rms = Math.sqrt(sumSq / Math.max(1, e - s));
-            active[f] = rms >= VAD_RMS_THRESHOLD;
+            frameRms[f] = Math.sqrt(sumSq / Math.max(1, e - s));
+        }
+        return frameRms;
+    }
+
+    public static double computeAdaptiveThreshold(double[] frameRms) {
+        if (frameRms == null || frameRms.length == 0) return 0.012;
+        double[] sorted = Arrays.copyOf(frameRms, frameRms.length);
+        Arrays.sort(sorted);
+        double p10 = sorted[Math.min(sorted.length - 1, (int) (sorted.length * 0.10))];
+        double p90 = sorted[Math.min(sorted.length - 1, (int) (sorted.length * 0.90))];
+        double th = Math.max(0.008, Math.min(0.032, p10 * 1.35));
+        if (p90 > 0.02 && th > p90 * 0.35) {
+            th = Math.max(0.008, p90 * 0.20);
+        }
+        return th;
+    }
+
+    /**
+     * Adaptive energy-based VAD pre-segmentation that drops noise floors and splits long dialogue
+     * only at quiet energy valleys (< 30s) rather than mid-word hard cuts.
+     */
+    public static List<SpeechChunk> detectSpeechChunks(float[] samples, boolean vadEnabled) {
+        double[] frameRms = computeFrameRms(samples);
+        double th = computeAdaptiveThreshold(frameRms);
+        return detectSpeechChunks(samples, frameRms, th, vadEnabled);
+    }
+
+    public static List<SpeechChunk> detectSpeechChunks(float[] samples, double[] frameRms,
+                                                         double threshold, boolean vadEnabled) {
+        if (samples.length == 0) return List.of();
+        if (!vadEnabled) {
+            return splitAtQuietValleys(0, samples.length, frameRms);
         }
 
-        // Bridge short silent pauses (< VAD_BRIDGE_FRAMES)
+        int totalFrames = frameRms.length;
+        boolean[] active = new boolean[totalFrames];
+        for (int f = 0; f < totalFrames; f++) {
+            active[f] = frameRms[f] >= threshold;
+        }
+
+        // Drop isolated < 3 frame noise spikes
+        int i = 0;
+        while (i < totalFrames) {
+            if (!active[i]) {
+                i++;
+                continue;
+            }
+            int j = i;
+            while (j < totalFrames && active[j]) j++;
+            if (j - i < 3) {
+                for (int k = i; k < j; k++) active[k] = false;
+            }
+            i = j;
+        }
+
+        // Bridge short silent pauses (<= VAD_BRIDGE_FRAMES)
         int lastActive = -1;
         for (int f = 0; f < totalFrames; f++) {
             if (active[f]) {
@@ -343,7 +446,7 @@ public class WhisperInProcessService {
             }
         }
 
-        // Pad active regions & build merged chunks capped at MAX_CHUNK_SAMPLES
+        // Pad active regions & split long spans cleanly at quiet energy valleys
         boolean[] padded = new boolean[totalFrames];
         for (int f = 0; f < totalFrames; f++) {
             if (active[f]) {
@@ -366,20 +469,264 @@ public class WhisperInProcessService {
 
             int startSample = startFrame * VAD_FRAME_SAMPLES;
             int endSample = Math.min(samples.length, endFrame * VAD_FRAME_SAMPLES);
-            result.addAll(splitByMaxLength(startSample, endSample));
+            result.addAll(splitAtQuietValleys(startSample, endSample, frameRms));
         }
         return result;
     }
 
-    private static List<SpeechChunk> splitByMaxLength(int start, int end) {
+    private static List<SpeechChunk> splitAtQuietValleys(int startSample, int endSample, double[] frameRms) {
         List<SpeechChunk> list = new ArrayList<>();
-        int cur = start;
-        while (cur < end) {
-            int next = Math.min(end, cur + MAX_CHUNK_SAMPLES);
-            list.add(new SpeechChunk(cur, next));
-            cur = next;
+        int cur = startSample;
+        while (endSample - cur > TARGET_CHUNK_SAMPLES) {
+            int searchStartSample = cur + MIN_SPLIT_SAMPLES;
+            int searchEndSample = Math.min(endSample - 2 * SAMPLE_RATE, cur + MAX_CHUNK_SAMPLES);
+            int splitSample;
+            if (searchEndSample <= searchStartSample || frameRms == null || frameRms.length == 0) {
+                splitSample = Math.min(endSample, cur + TARGET_CHUNK_SAMPLES);
+            } else {
+                int fStart = Math.max(0, searchStartSample / VAD_FRAME_SAMPLES);
+                int fEnd = Math.min(frameRms.length - 1, searchEndSample / VAD_FRAME_SAMPLES);
+                int bestFrame = findLowestMovingAvgFrame(frameRms, fStart, fEnd, 10);
+                splitSample = Math.max(cur + MIN_SPLIT_SAMPLES, Math.min(endSample, bestFrame * VAD_FRAME_SAMPLES));
+            }
+            list.add(new SpeechChunk(cur, splitSample));
+            cur = splitSample;
+        }
+        if (cur < endSample) {
+            list.add(new SpeechChunk(cur, endSample));
         }
         return list;
+    }
+
+    private static int findLowestMovingAvgFrame(double[] frameRms, int fStart, int fEnd, int windowFrames) {
+        int bestFrame = (fStart + fEnd) / 2;
+        double bestAvg = Double.MAX_VALUE;
+        int half = Math.max(1, windowFrames / 2);
+        for (int f = fStart; f <= fEnd; f++) {
+            int lo = Math.max(0, f - half);
+            int hi = Math.min(frameRms.length - 1, f + half);
+            double sum = 0;
+            for (int k = lo; k <= hi; k++) {
+                sum += frameRms[k];
+            }
+            double avg = sum / Math.max(1, hi - lo + 1);
+            if (avg < bestAvg) {
+                bestAvg = avg;
+                bestFrame = f;
+            }
+        }
+        return bestFrame;
+    }
+
+    /**
+     * Post-processes raw Whisper segments: filters hallucinations & repeats, trims silence tails,
+     * and splits multi-clause segments on punctuation snapping boundaries to audio energy valleys.
+     */
+    public static List<SubtitleSegment> postProcessSegments(List<SubtitleSegment> raw,
+                                                            double[] frameRms,
+                                                            double adaptiveThold) {
+        if (raw == null || raw.isEmpty()) return List.of();
+        List<SubtitleSegment> out = new ArrayList<>();
+        String prevNorm = "";
+
+        for (SubtitleSegment seg : raw) {
+            if (seg == null || seg.getChu() == null) continue;
+            String text = seg.getChu().trim();
+            if (text.isEmpty() || isHallucination(text)) continue;
+
+            String norm = text.replaceAll("[\\s\\p{Punct}，。！？、；：]+", "").toLowerCase(Locale.ROOT);
+            if (!norm.isEmpty() && norm.equals(prevNorm)) continue;
+            prevNorm = norm;
+
+            double[] bounds = trimSegmentToSpeechBounds(seg.getBd(), seg.getKt(), frameRms, adaptiveThold);
+            double bd = bounds[0];
+            double kt = bounds[1];
+
+            List<SubtitleSegment> pieces = splitSegmentByPunctuationAndValleys(text, bd, kt, frameRms);
+            for (SubtitleSegment p : pieces) {
+                if (!out.isEmpty()) {
+                    SubtitleSegment prev = out.get(out.size() - 1);
+                    if (p.getBd() < prev.getKt()) {
+                        p.setBd(prev.getKt());
+                    }
+                    if (p.getKt() <= p.getBd()) {
+                        p.setKt(p.getBd() + 0.35);
+                    }
+                }
+                p.setIndex(out.size() + 1);
+                out.add(p);
+            }
+        }
+        return out;
+    }
+
+    private static boolean isHallucination(String text) {
+        String lower = text.toLowerCase(Locale.ROOT).trim();
+        for (String phrase : HALLUCINATION_PHRASES) {
+            if (lower.contains(phrase)) return true;
+        }
+        return false;
+    }
+
+    private static double[] trimSegmentToSpeechBounds(double bd, double kt, double[] frameRms, double adaptiveThold) {
+        if (frameRms == null || frameRms.length == 0 || kt - bd <= 0.6) {
+            return new double[]{bd, Math.max(bd + 0.45, kt)};
+        }
+        double frameSec = VAD_FRAME_SAMPLES / (double) SAMPLE_RATE;
+        int startF = Math.max(0, (int) Math.floor(bd / frameSec));
+        int endF = Math.min(frameRms.length - 1, (int) Math.floor(kt / frameSec));
+        if (endF <= startF) {
+            return new double[]{bd, Math.max(bd + 0.45, kt)};
+        }
+        double segPeak = 0.0;
+        for (int f = startF; f <= endF; f++) {
+            if (frameRms[f] > segPeak) segPeak = frameRms[f];
+        }
+        double localThold = Math.max(adaptiveThold, segPeak * 0.20);
+        int firstActive = -1;
+        int lastActive = -1;
+        for (int f = startF; f <= endF; f++) {
+            if (frameRms[f] >= localThold) {
+                if (firstActive < 0) firstActive = f;
+                lastActive = f;
+            }
+        }
+        if (firstActive < 0) {
+            return new double[]{bd, Math.max(bd + 0.45, kt)};
+        }
+        double newBd = Math.max(bd, (firstActive * frameSec) - 0.12);
+        double newKt = Math.min(kt, ((lastActive + 1) * frameSec) + 0.15);
+        if (newKt - newBd < 0.45) {
+            newKt = Math.min(kt, newBd + 0.45);
+            if (newKt - newBd < 0.45) {
+                newBd = Math.max(bd, newKt - 0.45);
+            }
+        }
+        return new double[]{newBd, newKt};
+    }
+
+    private static List<SubtitleSegment> splitSegmentByPunctuationAndValleys(
+            String text, double bd, double kt, double[] frameRms) {
+        List<String> initialParts = new ArrayList<>();
+        for (String line : text.split("\\R+")) {
+            for (String clause : line.trim().split("(?<=[。！？.!?;；])")) {
+                String c = clause.trim();
+                if (!c.isEmpty()) initialParts.add(c);
+            }
+        }
+        if (initialParts.isEmpty()) {
+            initialParts.add(text);
+        }
+
+        double totalDur = Math.max(0.45, kt - bd);
+        List<String> expanded = new ArrayList<>();
+        for (String part : initialParts) {
+            if (totalDur > 3.5 && isLongClause(part)) {
+                for (String sub : part.split("(?<=[，,、])|\\s{2,}")) {
+                    String s = sub.trim();
+                    if (!s.isEmpty()) expanded.add(s);
+                }
+            } else {
+                expanded.add(part);
+            }
+        }
+
+        // Merge tiny fragments with neighbor
+        List<String> merged = new ArrayList<>();
+        for (String p : expanded) {
+            if (!merged.isEmpty() && isTinyFragment(merged.get(merged.size() - 1))) {
+                int lastIdx = merged.size() - 1;
+                merged.set(lastIdx, joinClauses(merged.get(lastIdx), p));
+            } else if (!merged.isEmpty() && isTinyFragment(p)) {
+                int lastIdx = merged.size() - 1;
+                merged.set(lastIdx, joinClauses(merged.get(lastIdx), p));
+            } else {
+                merged.add(p);
+            }
+        }
+
+        if (merged.size() <= 1) {
+            return List.of(new SubtitleSegment(1, bd, kt, merged.isEmpty() ? text : merged.get(0)));
+        }
+
+        int totalWeight = 0;
+        int[] weights = new int[merged.size()];
+        for (int i = 0; i < merged.size(); i++) {
+            int w = Math.max(1, merged.get(i).replaceAll("\\s+", "").length());
+            weights[i] = w;
+            totalWeight += w;
+        }
+
+        double[] boundaries = new double[merged.size() + 1];
+        boundaries[0] = bd;
+        boundaries[merged.size()] = kt;
+        double frameSec = VAD_FRAME_SAMPLES / (double) SAMPLE_RATE;
+
+        int cumWeight = 0;
+        for (int i = 1; i < merged.size(); i++) {
+            cumWeight += weights[i - 1];
+            double tEst = bd + totalDur * (cumWeight / (double) totalWeight);
+            double minAllowed = boundaries[i - 1] + 0.45;
+            int remainingParts = merged.size() - i;
+            double maxAllowed = kt - (remainingParts * 0.45);
+            if (maxAllowed < minAllowed) {
+                boundaries[i] = tEst;
+                continue;
+            }
+            double snapped = tEst;
+            if (frameRms != null && frameRms.length > 0) {
+                double winStart = Math.max(minAllowed, tEst - 0.55);
+                double winEnd = Math.min(maxAllowed, tEst + 0.55);
+                if (winEnd > winStart) {
+                    int fStart = Math.max(0, (int) Math.floor(winStart / frameSec));
+                    int fEnd = Math.min(frameRms.length - 1, (int) Math.ceil(winEnd / frameSec));
+                    if (fEnd >= fStart) {
+                        int bestF = findLowestMovingAvgFrame(frameRms, fStart, fEnd, 5);
+                        snapped = Math.max(minAllowed, Math.min(maxAllowed, bestF * frameSec));
+                    }
+                }
+            } else {
+                snapped = Math.max(minAllowed, Math.min(maxAllowed, tEst));
+            }
+            boundaries[i] = snapped;
+        }
+
+        List<SubtitleSegment> result = new ArrayList<>(merged.size());
+        for (int i = 0; i < merged.size(); i++) {
+            result.add(new SubtitleSegment(i + 1, boundaries[i], boundaries[i + 1], merged.get(i)));
+        }
+        return result;
+    }
+
+    private static boolean isLongClause(String text) {
+        boolean hasCjk = containsCjk(text);
+        int len = text.replaceAll("\\s+", "").length();
+        return hasCjk ? len > 16 : text.trim().length() > 45;
+    }
+
+    private static boolean isTinyFragment(String text) {
+        if (text.contains("!") || text.contains("！") || text.contains("?") || text.contains("？")) {
+            return false;
+        }
+        boolean hasCjk = containsCjk(text);
+        int strippedLen = text.replaceAll("[\\s\\p{Punct}，。！？、；：]+", "").length();
+        return hasCjk ? strippedLen < 4 : strippedLen < 10;
+    }
+
+    private static boolean containsCjk(String text) {
+        for (int i = 0; i < text.length(); i++) {
+            if (Character.UnicodeScript.of(text.charAt(i)) == Character.UnicodeScript.HAN) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String joinClauses(String left, String right) {
+        if (containsCjk(left) || containsCjk(right)) {
+            return left + right;
+        }
+        return left + " " + right;
     }
 
     private static String cleanTranscript(String raw) {
@@ -392,12 +739,10 @@ public class WhisperInProcessService {
         return t;
     }
 
-    private static String sanitizeModelName(String model) {
-        if (model == null) return "small";
-        return switch (model.toLowerCase(Locale.ROOT).trim()) {
-            case "tiny", "base", "small", "medium" -> model.toLowerCase(Locale.ROOT).trim();
-            default -> "small";
-        };
+    public static String sanitizeModelName(String model) {
+        if (model == null) return "large-v3-turbo-q5_0";
+        String m = model.toLowerCase(Locale.ROOT).trim();
+        return SUPPORTED_MODELS.contains(m) ? m : "large-v3-turbo-q5_0";
     }
 
     @PreDestroy

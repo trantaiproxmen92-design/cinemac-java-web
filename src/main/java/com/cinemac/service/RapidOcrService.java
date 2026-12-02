@@ -36,12 +36,13 @@ public class RapidOcrService {
                                                 Consumer<String> log) throws Exception {
         double fps = settings.getOcrFps() > 0 ? settings.getOcrFps() : 2.0;
         Path framesDir = Paths.get(props.getDataDir(), "tam", jobId, "ocr_frames");
+        cleanupDir(framesDir);
         Files.createDirectories(framesDir);
 
-        int x = settings.getBlurW() > 0 ? settings.getBlurX() : 8;
-        int y = settings.getBlurW() > 0 ? settings.getBlurY() : 80;
-        int w = settings.getBlurW() > 0 ? settings.getBlurW() : 84;
-        int h = settings.getBlurW() > 0 ? settings.getBlurH() : 16;
+        int x = settings.getBlurW() > 0 ? Math.max(0, Math.min(99, settings.getBlurX())) : 8;
+        int y = settings.getBlurH() > 0 ? Math.max(0, Math.min(99, settings.getBlurY())) : 80;
+        int w = settings.getBlurW() > 0 ? Math.max(1, Math.min(100 - x, settings.getBlurW())) : Math.min(84, 100 - x);
+        int h = settings.getBlurH() > 0 ? Math.max(1, Math.min(100 - y, settings.getBlurH())) : Math.min(16, 100 - y);
 
         String vf = String.format(Locale.ROOT,
                 "fps=%.2f,crop=iw*%d/100:ih*%d/100:iw*%d/100:ih*%d/100", fps, w, h, x, y);

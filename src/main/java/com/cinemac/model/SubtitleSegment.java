@@ -1,9 +1,12 @@
 package com.cinemac.model;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+
 /**
  * Mirrors CineMac's cached subtitle JSON format: {"bd": startSec, "kt": endSec, "chu": text}
- * extended with translated text and speaker role for multi-character dubbing.
+ * extended with translated text, speaker role, gender, and translation status for multi-character dubbing.
  */
+@JsonIgnoreProperties(ignoreUnknown = true)
 public class SubtitleSegment {
     private int index;
     private double bd;
@@ -11,7 +14,9 @@ public class SubtitleSegment {
     private String chu;
     private String translated;
     private String role = "Narrator";
+    private String gender = "";
     private String voiceId;
+    private boolean translatedOk = false;
 
     public SubtitleSegment() {}
 
@@ -34,6 +39,10 @@ public class SubtitleSegment {
     public void setTranslated(String translated) { this.translated = translated; }
     public String getRole() { return role; }
     public void setRole(String role) { this.role = role; }
+    public String getGender() { return gender; }
+    public void setGender(String gender) { this.gender = gender; }
     public String getVoiceId() { return voiceId; }
     public void setVoiceId(String voiceId) { this.voiceId = voiceId; }
+    public boolean isTranslatedOk() { return translatedOk; }
+    public void setTranslatedOk(boolean translatedOk) { this.translatedOk = translatedOk; }
 }
