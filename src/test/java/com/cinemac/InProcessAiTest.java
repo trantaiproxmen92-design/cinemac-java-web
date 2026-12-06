@@ -267,4 +267,23 @@ class InProcessAiTest {
         assertTrue(trimmedDur < 0.55 && trimmedDur > 0.38,
                 "Expected trimmed WAV duration ~0.46s, got: " + trimmedDur);
     }
+
+    @Test
+    void sortEpisodePathsAscendingOrdersFrom01ToEnd() {
+        List<Path> input = List.of(
+                Path.of("C:/tmp/67_第67集.mp4"),
+                Path.of("C:/tmp/10_第10集.mp4"),
+                Path.of("C:/tmp/02_第2集.mp4"),
+                Path.of("C:/tmp/Tap_3.mp4"),
+                Path.of("C:/tmp/01_第1集.mp4")
+        );
+        List<String> sortedNames = com.cinemac.service.MovieRepoService.sortEpisodePathsAscending(input)
+                .stream()
+                .map(p -> p.getFileName().toString())
+                .toList();
+        assertEquals(
+                List.of("01_第1集.mp4", "02_第2集.mp4", "Tap_3.mp4", "10_第10集.mp4", "67_第67集.mp4"),
+                sortedNames
+        );
+    }
 }

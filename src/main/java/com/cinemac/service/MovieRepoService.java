@@ -1863,15 +1863,34 @@ public class MovieRepoService {
         if (!Files.isDirectory(root)) return List.of();
         List<Map<String, Object>> out = new ArrayList<>();
         try (Stream<Path> walk = Files.walk(root, 3)) {
-            List<Path> files = walk
+            List<Path> rawFiles = walk
                     .filter(Files::isRegularFile)
                     .filter(p -> {
                         String n = p.getFileName().toString().toLowerCase(Locale.ROOT);
                         return n.endsWith(".mp4") && !n.endsWith(".part.mp4");
                     })
-                    .sorted(Comparator.comparing((Path p) -> {
-                        try { return Files.getLastModifiedTime(p).toMillis(); } catch (Exception e) { return 0L; }
-                    }).reversed())
+                    .toList();
+            Map<Path, Long> folderLatestMtime = new HashMap<>();
+            for (Path p : rawFiles) {
+                Path parent = p.getParent();
+                long mt = safeMtime(p);
+                folderLatestMtime.merge(parent, mt, Math::max);
+            }
+            List<Path> files = rawFiles.stream()
+                    .sorted((a, b) -> {
+                        Path pa = a.getParent();
+                        Path pb = b.getParent();
+                        if (!Objects.equals(pa, pb)) {
+                            int cmpTime = Long.compare(
+                                    folderLatestMtime.getOrDefault(pb, 0L),
+                                    folderLatestMtime.getOrDefault(pa, 0L)
+                            );
+                            if (cmpTime != 0) return cmpTime;
+                            int cmpDir = pa.toString().compareToIgnoreCase(pb.toString());
+                            if (cmpDir != 0) return cmpDir;
+                        }
+                        return compareEpisodePaths(a, b);
+                    })
                     .toList();
             for (Path p : files) {
                 String rel = root.relativize(p).toString().replace("\\", "/");
@@ -1903,6 +1922,7 @@ public class MovieRepoService {
             }
             valid.add(p);
         }
+        valid = sortEpisodePathsAscending(valid);
         String stem = sanitizeFileName(
                 (outputName != null && !outputName.isBlank()) ? outputName : "Ghep_" + System.currentTimeMillis());
         if (stem.toLowerCase(Locale.ROOT).endsWith(".mp4")) {
@@ -1935,10 +1955,87 @@ public class MovieRepoService {
                     throw new IllegalStateException("FFmpeg ghép tập lỗi:\n" + r2.output);
                 }
             }
-            appLog.info("KhoPhim", "Đã ghép " + valid.size() + " tập -> " + outFile.getFileName());
+            appLog.info("KhoPhim", "Đã ghép " + valid.size() + " tập ("
+                    + valid.get(0).getFileName() + " → " + valid.get(valid.size() - 1).getFileName()
+                    + ") -> " + outFile.getFileName());
             return outFile;
         } finally {
             Files.deleteIfExists(listFile);
+        }
+    }
+
+    public static List<Path> sortEpisodePathsAscending(List<Path> paths) {
+        if (paths == null || paths.size() <= 1) return paths != null ? List.copyOf(paths) : List.of();
+        List<Path> sorted = new ArrayList<>(paths);
+        sorted.sort(MovieRepoService::compareEpisodePaths);
+        return sorted;
+    }
+
+    private static int compareEpisodePaths(Path a, Path b) {
+        String fa = a.getFileName() != null ? a.getFileName().toString() : a.toString();
+        String fb = b.getFileName() != null ? b.getFileName().toString() : b.toString();
+        long epA = extractEpisodeNumber(fa);
+        long epB = extractEpisodeNumber(fb);
+        int cmpNum = Long.compare(epA, epB);
+        if (cmpNum != 0) return cmpNum;
+        int cmpNat = compareNatural(fa, fb);
+        if (cmpNat != 0) return cmpNat;
+        return a.toString().compareToIgnoreCase(b.toString());
+    }
+
+    private static final Pattern EP_LEADING_NUM = Pattern.compile("^(\\d+)");
+    private static final Pattern EP_TAG_NUM = Pattern.compile("(?i)(?:tap|tập|ep|e|第|p)[_\\s-]*(\\d+)");
+    private static final Pattern EP_ANY_NUM = Pattern.compile("(\\d+)");
+    private static final Pattern NAT_CHUNK = Pattern.compile("(\\d+|\\D+)");
+
+    private static long extractEpisodeNumber(String fileName) {
+        if (fileName == null || fileName.isBlank()) return Long.MAX_VALUE;
+        String stem = fileName.replaceFirst("(?i)\\.mp4$", "");
+        Matcher m1 = EP_LEADING_NUM.matcher(stem);
+        if (m1.find()) return parseSafeLong(m1.group(1));
+        Matcher m2 = EP_TAG_NUM.matcher(stem);
+        if (m2.find()) return parseSafeLong(m2.group(1));
+        Matcher m3 = EP_ANY_NUM.matcher(stem);
+        if (m3.find()) return parseSafeLong(m3.group(1));
+        return Long.MAX_VALUE;
+    }
+
+    private static long parseSafeLong(String digits) {
+        try {
+            if (digits.length() > 15) return Long.MAX_VALUE;
+            return Long.parseLong(digits);
+        } catch (NumberFormatException e) {
+            return Long.MAX_VALUE;
+        }
+    }
+
+    private static int compareNatural(String a, String b) {
+        Matcher ma = NAT_CHUNK.matcher(a);
+        Matcher mb = NAT_CHUNK.matcher(b);
+        while (ma.find() && mb.find()) {
+            String ca = ma.group(1);
+            String cb = mb.group(1);
+            boolean da = Character.isDigit(ca.charAt(0));
+            boolean db = Character.isDigit(cb.charAt(0));
+            int cmp;
+            if (da && db) {
+                String sa = ca.replaceFirst("^0+(?!$)", "");
+                String sb = cb.replaceFirst("^0+(?!$)", "");
+                cmp = sa.length() != sb.length() ? Integer.compare(sa.length(), sb.length()) : sa.compareTo(sb);
+                if (cmp == 0) cmp = Integer.compare(ca.length(), cb.length());
+            } else {
+                cmp = ca.compareToIgnoreCase(cb);
+            }
+            if (cmp != 0) return cmp;
+        }
+        return Integer.compare(a.length(), b.length());
+    }
+
+    private static long safeMtime(Path p) {
+        try {
+            return Files.getLastModifiedTime(p).toMillis();
+        } catch (IOException e) {
+            return 0L;
         }
     }
 
