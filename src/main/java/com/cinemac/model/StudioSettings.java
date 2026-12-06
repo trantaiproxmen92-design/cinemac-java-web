@@ -10,6 +10,7 @@ import java.util.Map;
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class StudioSettings {
     // AI provider & translation settings
+    private String externalWatchDir = "";
     private String aiProvider = "aistudio_web"; // aistudio_web | gemini_api
     private String geminiApiKey = "";
     private String geminiApiKeys = "";
@@ -114,6 +115,8 @@ public class StudioSettings {
     private String pronunciationDict = "";
     private Map<String, String> roleVoiceMap = new LinkedHashMap<>();
 
+    public String getExternalWatchDir() { return externalWatchDir; }
+    public void setExternalWatchDir(String externalWatchDir) { this.externalWatchDir = externalWatchDir; }
     public String getAiProvider() { return aiProvider; }
     public void setAiProvider(String aiProvider) { this.aiProvider = aiProvider; }
     public String getGeminiApiKey() { return geminiApiKey; }

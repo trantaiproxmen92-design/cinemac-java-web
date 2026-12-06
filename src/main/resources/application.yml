@@ -2,6 +2,9 @@ server:
   port: 8088
 
 spring:
+  mvc:
+    async:
+      request-timeout: -1
   servlet:
     multipart:
       max-file-size: 2GB
@@ -20,3 +23,26 @@ cinemac:
   piper-model-dir: ./du_lieu/giong_piper
   yt-dlp-path: ./du_lieu/tools/yt-dlp.exe
   aistudio-url: https://aistudio.google.com/prompts/new_chat
+
+openhongguo:
+  api-origin: ${OHG_API_ORIGIN:https://api5-normal-sinfonlinea.fqnovel.com}
+  register-origin: ${OHG_REGISTER_ORIGIN:https://log5-applog-lq.fqnovel.com}
+  distribution-origin: ${OHG_DISTRIBUTION_ORIGIN:https://api5-normal-sinfonlinea.fqnovel.com}
+  signer-url: ${OHG_SIGNER_URL:}
+  signer-token: ${OHG_SIGNER_TOKEN:}
+  profile-path: ${OHG_PROFILE_PATH:./du_lieu/hongguo_anonymous.json}
+  retry-attempts: 3
+  device-resets: 2
+  timeout-seconds: 30
+  device:
+    brand: Xiaomi
+    model: 23127PN0CC
+    market-name: Xiaomi 14
+    os-version: "14"
+    os-api: 34
+    build: "UKQ1.230804.001"
+    resolution: "1200*2670"
+    dpi: 460
+    channel: "xiaomi_8662_64"
+    app-version: "7.3.9.32"
+    version-code: 73932

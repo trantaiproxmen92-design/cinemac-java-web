@@ -3,6 +3,10 @@ package com.cinemac.service;
 import com.cinemac.config.CineMacProperties;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.github.openhongguo.web.client.HongguoClient;
+import io.github.openhongguo.web.model.Page;
+import io.github.openhongguo.web.model.SeriesModels;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
@@ -40,14 +44,44 @@ public class MovieRepoService {
 
     private static final String LZ_API = "https://cj.lziapi.com/api.php/provide/vod/";
     private static final String FF_API = "https://cj.ffzyapi.com/api.php/provide/vod/";
+    private static final String HONGNIU_API = "https://www.hongniuzy2.com/api.php/provide/vod/";
+    private static final String BF_API = "https://bfzyapi.com/api.php/provide/vod/";
+    private static final String SUBO_API = "https://subocaiji.com/api.php/provide/vod/";
     private static final String NGUONC_API = "https://phim.nguonc.com/api";
     private static final String ACFUN_ORIGIN = "https://www.acfun.cn/";
+    private static final String HONGGUO_BASE = "https://hongguoduanju.com";
+    private static final Map<String, String> HONGGUO_HEADERS = Map.of(
+            "Referer", "https://hongguoduanju.com/",
+            "Accept-Language", "zh-CN,zh;q=0.9"
+    );
+
+    private static final List<String> ALL_MACCMS_APIS = List.of(
+            HONGNIU_API, BF_API, SUBO_API, LZ_API, FF_API
+    );
+
+    private static final Map<String, String> PREFIX_TO_API = Map.of(
+            "lz:", LZ_API,
+            "ff:", FF_API,
+            "hn:", HONGNIU_API,
+            "bf:", BF_API,
+            "sb:", SUBO_API
+    );
+
+    private static String apiToPrefix(String apiBase) {
+        for (Map.Entry<String, String> e : PREFIX_TO_API.entrySet()) {
+            if (e.getValue().equals(apiBase)) return e.getKey();
+        }
+        return "lz:";
+    }
 
     private record MacCmsSourceSpec(String label, String apiBase, String defaultTypeId, String note) {}
 
     private static final Map<String, MacCmsSourceSpec> MACCMS_SOURCES = Map.ofEntries(
             Map.entry("lziapi", new MacCmsSourceSpec("Kho TQ Tổng Hợp", LZ_API, "", "Tất cả phim & ngắn tập M3U8")),
-            Map.entry("hongguo", new MacCmsSourceSpec("Hồng Quả (Ngắn Tập)", LZ_API, "46", "Phim ngắn tập & AI Mạn Kịch M3U8")),
+            Map.entry("hongguo", new MacCmsSourceSpec("Hồng Quả (Ngắn Tập)", HONGNIU_API, "48", "Ngắn tập lật kèo/đô thị mới nhất M3U8")),
+            Map.entry("hongniu", new MacCmsSourceSpec("Hồng Ngưu (Mới Nhất)", HONGNIU_API, "", "Kho Hồng Ngưu tổng hợp mới nhất M3U8")),
+            Map.entry("baofeng", new MacCmsSourceSpec("Bạo Phong (174K+)", BF_API, "58", "Kho ngắn tập Bạo Phong M3U8")),
+            Map.entry("subo", new MacCmsSourceSpec("Tốc Bá (Mới Nhất)", SUBO_API, "45", "Kho AI Mạn Kịch & Ngắn Tập Tốc Bá M3U8")),
             Map.entry("dramabox", new MacCmsSourceSpec("DramaBox", FF_API, "36", "Phim ngắn tập DramaBox M3U8")),
             Map.entry("iqiyi", new MacCmsSourceSpec("iQIYI", LZ_API, "13", "Phim bộ Trung Quốc M3U8")),
             Map.entry("tencent", new MacCmsSourceSpec("Tencent", FF_API, "13", "Phim bộ Tencent M3U8")),
@@ -59,17 +93,28 @@ public class MovieRepoService {
             Map.entry("pptv", new MacCmsSourceSpec("PPTV", FF_API, "4", "Hoạt hình & Anime M3U8")),
             Map.entry("wasu", new MacCmsSourceSpec("Wasu (Review)", LZ_API, "35", "Giải thích & Tóm tắt phim M3U8")),
             Map.entry("letv", new MacCmsSourceSpec("LeTV (Hành Động)", LZ_API, "6", "Phim hành động M3U8")),
-            Map.entry("aimanga", new MacCmsSourceSpec("AI Mạn Kịch", LZ_API, "52", "Truyện tranh động AI M3U8"))
+            Map.entry("aimanga", new MacCmsSourceSpec("AI Mạn Kịch", HONGNIU_API, "51", "Truyện tranh động AI mới nhất M3U8"))
     );
 
     private final CineMacProperties props;
     private final AppLogService appLog;
     private final ObjectMapper mapper;
+    private final HongguoClient hongguoClient;
+    private final int serverPort;
     private final HttpClient httpClient = HttpClient.newBuilder()
             .followRedirects(HttpClient.Redirect.NORMAL)
             .connectTimeout(Duration.ofSeconds(10))
             .build();
 
+    private final Map<String, String> hongguoCursors = new ConcurrentHashMap<>();
+    private final Map<String, PosterPayload> posterCache = Collections.synchronizedMap(
+            new LinkedHashMap<>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, PosterPayload> eldest) {
+                    return size() > 240;
+                }
+            }
+    );
     private final Map<String, DownloadJob> downloadJobs = new ConcurrentHashMap<>();
     private final ExecutorService jobManagerExecutor = Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r, "repo-dl-mgr");
@@ -77,10 +122,13 @@ public class MovieRepoService {
         return t;
     });
 
-    public MovieRepoService(CineMacProperties props, AppLogService appLog, ObjectMapper mapper) {
+    public MovieRepoService(CineMacProperties props, AppLogService appLog, ObjectMapper mapper,
+                            HongguoClient hongguoClient, @Value("${server.port:8088}") int serverPort) {
         this.props = props;
         this.appLog = appLog;
         this.mapper = mapper;
+        this.hongguoClient = hongguoClient;
+        this.serverPort = serverPort;
     }
 
     public record MovieCard(
@@ -192,6 +240,9 @@ public class MovieRepoService {
         list.add(Map.of("id", "youtube", "label", "▶ YouTube", "group", "video"));
         list.add(Map.of("id", "acfun", "label", "🅰 AcFun", "group", "video"));
         list.add(Map.of("id", "hongguo", "label", "🍎 Hồng Quả (Ngắn Tập)", "group", "cn"));
+        list.add(Map.of("id", "hongniu", "label", "🐂 Hồng Ngưu Ngắn Tập", "group", "cn"));
+        list.add(Map.of("id", "baofeng", "label", "⚡ Bạo Phong (174K+)", "group", "cn"));
+        list.add(Map.of("id", "subo", "label", "🚀 Tốc Bá Ngắn Tập", "group", "cn"));
         list.add(Map.of("id", "dramabox", "label", "📱 DramaBox", "group", "cn"));
         list.add(Map.of("id", "aimanga", "label", "🤖 AI Mạn Kịch", "group", "cn"));
         list.add(Map.of("id", "iqiyi", "label", "🟩 iQIYI", "group", "cn"));
@@ -239,6 +290,10 @@ public class MovieRepoService {
                     direct.episodeTotal() + " tập", "HD", kw
             );
             return Map.of("source", src, "page", 1, "totalPages", 1, "items", List.of(card), "directDetail", direct);
+        }
+
+        if ("hongguo".equals(src)) {
+            return browseHongguo(listType, category, kw, safePage);
         }
 
         if (MACCMS_SOURCES.containsKey(src)) {
@@ -355,7 +410,7 @@ public class MovieRepoService {
             url.append("&t=").append(spec.defaultTypeId());
         }
         JsonNode root = getJson(url.toString());
-        String hostPrefix = LZ_API.equals(spec.apiBase()) ? "lz:" : "ff:";
+        String hostPrefix = apiToPrefix(spec.apiBase());
         JsonNode list = root.path("list");
         List<MovieCard> items = new ArrayList<>();
         if (list.isArray()) {
@@ -554,9 +609,16 @@ public class MovieRepoService {
         if ("url".equals(src) || target.startsWith("http://") || target.startsWith("https://")) {
             return inspectLinks(target);
         }
-        if (target.startsWith("lz:") || target.startsWith("ff:")) {
-            boolean isFf = target.startsWith("ff:");
-            return getMacCmsDetail(src, isFf ? FF_API : LZ_API, target.substring(3));
+        if (target.startsWith("hg:") || target.startsWith("ohg:")) {
+            return getHongguoDetail(target);
+        }
+        for (Map.Entry<String, String> e : PREFIX_TO_API.entrySet()) {
+            if (target.startsWith(e.getKey())) {
+                return getMacCmsDetail(src, e.getValue(), target.substring(e.getKey().length()));
+            }
+        }
+        if ("hongguo".equals(src)) {
+            return getHongguoDetail(target);
         }
         if (MACCMS_SOURCES.containsKey(src)) {
             return getMacCmsDetail(src, MACCMS_SOURCES.get(src).apiBase(), target);
@@ -681,7 +743,7 @@ public class MovieRepoService {
     }
 
     private MovieDetail getMacCmsDetail(String displaySource, String apiBase, String rawVodId) throws Exception {
-        String vodId = rawVodId.replaceFirst("^(lz|ff):", "");
+        String vodId = rawVodId.replaceFirst("^(lz|ff|hn|bf|sb):", "");
         JsonNode root = getJson(apiBase + "?ac=detail&ids=" + URLEncoder.encode(vodId, StandardCharsets.UTF_8));
         JsonNode list = root.path("list");
         if (!list.isArray() || list.isEmpty()) {
@@ -736,7 +798,7 @@ public class MovieRepoService {
         }
         String srcOut = displaySource != null && !displaySource.isBlank() ? displaySource : "lziapi";
         return new MovieDetail(
-                srcOut, (LZ_API.equals(apiBase) ? "lz:" : "ff:") + vodId,
+                srcOut, apiToPrefix(apiBase) + vodId,
                 name, originName, poster, year, remarks, epTot, desc,
                 apiBase + "?ac=detail&ids=" + vodId, servers
         );
@@ -770,9 +832,12 @@ public class MovieRepoService {
                     List.of(new ServerGroup("Link Trực Tiếp", eps)));
         }
 
-        // Single platform URL via yt-dlp --flat-playlist, with smart Webpage Title -> M3U8 fallback
+        // Single platform URL via yt-dlp --flat-playlist, with official Hongguo & Webpage Title -> M3U8 fallback
         if (urls.size() == 1) {
             String singleUrl = urls.get(0);
+            if (isHongguoSeriesUrl(singleUrl)) {
+                return getHongguoDetail(singleUrl);
+            }
             try {
                 Path ytDlp = resolveYtDlp();
                 String json = runCommandCapture(List.of(
@@ -846,12 +911,450 @@ public class MovieRepoService {
             throw ytEx;
         }
 
+        MovieDetail mirror = findAnyMirrorMatchByTitle(extractedTitle);
+        if (mirror != null) return mirror;
+
+        String host = "";
+        try { host = URI.create(singleUrl).getHost(); } catch (Exception ignored) {}
+        throw new IllegalArgumentException(
+                "Đã đọc tên phim «" + extractedTitle + "» từ trang web"
+                        + (host != null && !host.isBlank() ? " (" + host + ")" : "")
+                        + ", nhưng kho M3U8 chưa có bản mirror của bộ này và yt-dlp chưa hỗ trợ tải trực tiếp từ trang này. "
+                        + "Hãy thử tìm theo tên ngắn hơn trong tab 🍎 Hồng Quả hoặc 🌏 Kho TQ.");
+    }
+
+    private static boolean isHongguoSeriesUrl(String url) {
+        return url != null && Pattern.compile("hongguoduanju\\.com/(?:player/\\d+|detail\\b)", Pattern.CASE_INSENSITIVE).matcher(url).find();
+    }
+
+    public static String parseHongguoSeriesId(String input) {
+        if (input == null) return "";
+        String s = input.trim();
+        if (s.startsWith("ohg:")) s = s.substring(4).trim();
+        else if (s.startsWith("hg:")) s = s.substring(3).trim();
+        if (s.matches("^\\d{10,}$")) return s;
+        Matcher m = Pattern.compile("[?&]series_id=(\\d{10,})", Pattern.CASE_INSENSITIVE).matcher(s);
+        if (m.find()) return m.group(1);
+        Matcher m2 = Pattern.compile("/(?:player|detail)/(\\d{10,})", Pattern.CASE_INSENSITIVE).matcher(s);
+        return m2.find() ? m2.group(1) : "";
+    }
+
+    public List<Map<String, String>> listHongguoCategories() {
+        try {
+            List<SeriesModels.CategoryTab> tabs = hongguoClient.categories("1");
+            List<Map<String, String>> out = new ArrayList<>();
+            for (SeriesModels.CategoryTab t : tabs) {
+                if (t.categoryId() == null || t.categoryId().isBlank()) continue;
+                String label = t.name() != null ? t.name() : t.categoryId();
+                if (t.group() != null && !t.group().isBlank()) {
+                    label += " (" + t.group() + ")";
+                }
+                out.add(Map.of("slug", t.categoryId(), "name", label));
+            }
+            return out;
+        } catch (Exception e) {
+            appLog.warn("MovieRepo", "Lấy danh mục Hồng Quả App thất bại: " + e.getMessage());
+            return List.of();
+        }
+    }
+
+    private MovieCard toHongguoMovieCard(SeriesModels.Series s) {
+        String score = (s.score() != null && !s.score().isBlank())
+                ? "★ " + s.score()
+                : (s.category() != null && !s.category().isBlank() ? s.category() : "Hồng Quả");
+        String epLabel = s.episodeCount() > 0 ? (s.episodeCount() + " tập") : (s.status() != null ? s.status() : "Hồng Quả");
+        String quality = (s.hotValue() != null && !s.hotValue().isBlank()) ? ("🔥 " + s.hotValue()) : "App/CENC";
+        return new MovieCard(
+                "hongguo", "ohg:" + s.id(),
+                s.title() != null ? s.title() : s.id(),
+                score,
+                s.coverUrl() != null ? s.coverUrl() : "",
+                s.contentType() != null ? s.contentType() : "",
+                epLabel,
+                quality,
+                "ohg:" + s.id()
+        );
+    }
+
+    private Map<String, Object> browseHongguo(String listType, String category, String kw, int page) throws Exception {
+        String cat = category != null ? category.trim() : "";
+        String lt = listType != null ? listType.trim().toLowerCase(Locale.ROOT) : "ohg:discover";
+
+        if (!kw.isEmpty()) {
+            try {
+                String cursorKey = "search|" + kw + "|" + page;
+                String cursor = page <= 1 ? "" : hongguoCursors.getOrDefault(cursorKey, String.valueOf((page - 1) * 20));
+                Page<SeriesModels.Series> res = hongguoClient.search(kw, "", cursor);
+                if (res != null && res.items() != null && !res.items().isEmpty()) {
+                    if (res.cursor() != null && !res.cursor().isBlank()) {
+                        hongguoCursors.put("search|" + kw + "|" + (page + 1), res.cursor());
+                    }
+                    List<MovieCard> items = res.items().stream().map(this::toHongguoMovieCard).toList();
+                    int totalPages = res.hasMore() ? Math.max(page + 1, 2) : page;
+                    return Map.of("source", "hongguo", "page", page, "totalPages", totalPages, "items", items);
+                }
+            } catch (Exception e) {
+                appLog.warn("MovieRepo", "Tìm Hồng Quả App fallback web: " + e.getMessage());
+            }
+            try {
+                String url = HONGGUO_BASE + "/api/search/result?aid=8662&query="
+                        + URLEncoder.encode(kw.length() > 80 ? kw.substring(0, 80) : kw, StandardCharsets.UTF_8)
+                        + "&page=" + page;
+                JsonNode root = getJson(url, HONGGUO_HEADERS);
+                JsonNode searchList = root.path("searchList");
+                List<MovieCard> items = new ArrayList<>();
+                if (searchList.isArray()) {
+                    for (JsonNode row : searchList) {
+                        JsonNode vd = row.path("video_data");
+                        String sid = vd.path("series_id").asText("");
+                        if (sid.isEmpty()) continue;
+                        String title = vd.path("series_title").asText(vd.path("series_name").asText(row.path("name").asText("")));
+                        String cover = vd.path("series_cover").asText("").replace("\\/", "/");
+                        int epCnt = vd.path("episode_cnt").asInt(0);
+                        String right = vd.path("episode_right_text").asText("");
+                        String epLabel = !right.isBlank() ? right : (epCnt > 0 ? (epCnt + " tập") : "Hồng Quả");
+                        String score = vd.path("rating").asText("");
+                        items.add(new MovieCard("hongguo", "hg:" + sid, title, score.isBlank() ? "Hồng Quả" : ("★ " + score),
+                                cover, "", epLabel, "Web/M3U8", HONGGUO_BASE + "/player/" + sid));
+                    }
+                }
+                if (!items.isEmpty()) {
+                    int totalPages = Math.max(1, root.path("totalPages").asInt(1));
+                    return Map.of("source", "hongguo", "page", page, "totalPages", totalPages, "items", items);
+                }
+            } catch (Exception ignored) {}
+            return browseMacCms("hongguo", MACCMS_SOURCES.get("hongguo"), kw, page);
+        }
+
+        if (!cat.isEmpty() && !lt.startsWith("mirror:") && !lt.startsWith("cat:") && !lt.startsWith("rank:")) {
+            String cursorKey = "cat|" + cat + "|" + page;
+            String cursor = page <= 1 ? "" : hongguoCursors.getOrDefault(cursorKey, String.valueOf((page - 1) * 20));
+            Page<SeriesModels.Series> res = hongguoClient.categoryLanding(cat, cursor);
+            if (res.cursor() != null && !res.cursor().isBlank()) {
+                hongguoCursors.put("cat|" + cat + "|" + (page + 1), res.cursor());
+            }
+            List<MovieCard> items = res.items().stream().map(this::toHongguoMovieCard).toList();
+            int totalPages = res.hasMore() ? Math.max(page + 1, 2) : page;
+            return Map.of("source", "hongguo", "page", page, "totalPages", totalPages, "items", items);
+        }
+
+        if (lt.startsWith("ohg:")) {
+            String cursorKey = lt + "|" + page;
+            String cursor = page <= 1 ? "" : hongguoCursors.getOrDefault(cursorKey, "");
+            Page<SeriesModels.Series> seriesPage;
+            if ("ohg:rank".equals(lt)) {
+                String rCursor = cursor.isEmpty() && page > 1 ? String.valueOf((page - 1) * 20) : cursor;
+                Page<SeriesModels.RankItem> rk = hongguoClient.shortRank("all", rCursor);
+                List<SeriesModels.Series> sl = rk.items().stream().map(SeriesModels.RankItem::series).filter(Objects::nonNull).toList();
+                seriesPage = new Page<>(sl, rk.cursor(), rk.hasMore());
+            } else if ("ohg:rankgroup".equals(lt)) {
+                Page<SeriesModels.RankItem> rk = hongguoClient.rankRows("", (page - 1) * 20);
+                List<SeriesModels.Series> sl = rk.items().stream().map(SeriesModels.RankItem::series).filter(Objects::nonNull).toList();
+                seriesPage = new Page<>(sl, rk.cursor(), rk.hasMore());
+            } else if ("ohg:new".equals(lt)) {
+                String nCursor = cursor.isEmpty() && page > 1 ? String.valueOf((page - 1) * 20) : cursor;
+                seriesPage = hongguoClient.newReleases("", nCursor);
+            } else if (lt.startsWith("ohg:filter:")) {
+                String genre = lt.substring("ohg:filter:".length());
+                String fCursor = cursor.isEmpty() && page > 1 ? String.valueOf((page - 1) * 18) : cursor;
+                seriesPage = hongguoClient.shortFilter(Map.of("genre", genre, "cursor", fCursor));
+            } else {
+                String channel = switch (lt) {
+                    case "ohg:discover:short" -> "live";
+                    case "ohg:discover:comic" -> "motion";
+                    case "ohg:discover:film" -> "电影";
+                    case "ohg:discover:classic" -> "经典";
+                    default -> "recommend";
+                };
+                seriesPage = hongguoClient.discover(channel, cursor);
+                if ("recommend".equals(channel) && page <= 1 && (seriesPage == null || seriesPage.items() == null || seriesPage.items().isEmpty())) {
+                    seriesPage = hongguoClient.discover("live", "");
+                }
+            }
+            if (seriesPage.cursor() != null && !seriesPage.cursor().isBlank()) {
+                hongguoCursors.put(lt + "|" + (page + 1), seriesPage.cursor());
+            }
+            List<MovieCard> items = seriesPage.items().stream().map(this::toHongguoMovieCard).toList();
+            int totalPages = seriesPage.hasMore() ? Math.max(page + 1, 2) : page;
+            return Map.of("source", "hongguo", "page", page, "totalPages", totalPages, "items", items);
+        }
+
+        if (lt.startsWith("mirror:")) {
+            MacCmsSourceSpec spec = switch (lt) {
+                case "mirror:aimanga" -> MACCMS_SOURCES.get("aimanga");
+                case "mirror:baofeng" -> MACCMS_SOURCES.get("baofeng");
+                default -> MACCMS_SOURCES.get("hongguo");
+            };
+            return browseMacCms("hongguo", spec, "", page);
+        }
+
+        boolean isRank = lt.startsWith("rank:");
+        String slug;
+        if (lt.startsWith("cat:") || lt.startsWith("rank:")) {
+            slug = lt.substring(lt.indexOf(':') + 1);
+        } else {
+            slug = "real-drama";
+        }
+        String pageUrl = HONGGUO_BASE + (isRank ? "/rank/" : "/category/") + slug + (page > 1 ? ("?page=" + page) : "");
+        String html = getText(pageUrl, HONGGUO_HEADERS);
+        String arrKey = isRank ? "rankList" : "recommendList";
+        String arrJson = extractJsonArrayAfterKey(html, arrKey);
+        List<MovieCard> items = new ArrayList<>();
+        if (arrJson != null) {
+            JsonNode arr = mapper.readTree(arrJson);
+            if (arr.isArray()) {
+                for (JsonNode it : arr) {
+                    String sid = isRank
+                            ? it.path("seriesId").asText(it.path("id").asText(""))
+                            : it.path("series_id").asText("");
+                    if (sid.isEmpty()) continue;
+                    String title = isRank ? it.path("title").asText("") : it.path("series_name").asText("");
+                    String cover = (isRank ? it.path("cover").asText("") : it.path("series_cover").asText("")).replace("\\/", "/");
+                    String epLabel;
+                    if (isRank) {
+                        int r = it.path("rank").asInt(0);
+                        String heat = it.path("heatText").asText("");
+                        int epN = it.path("episodeVids").isArray() ? it.path("episodeVids").size() : 0;
+                        epLabel = (r > 0 ? ("#" + r + " ") : "") + (!heat.isBlank() ? heat : (epN > 0 ? (epN + " tập") : "Hot"));
+                    } else {
+                        String rt = it.path("episode_right_text").asText("");
+                        int ec = it.path("episode_cnt").asInt(0);
+                        epLabel = !rt.isBlank() ? rt : (ec > 0 ? (ec + " tập") : "Hồng Quả");
+                    }
+                    String rating = isRank ? "" : it.path("rating").asText("");
+                    items.add(new MovieCard("hongguo", "hg:" + sid, title, rating.isBlank() ? "Hồng Quả" : ("★ " + rating),
+                            cover, "", epLabel, "Web/M3U8", HONGGUO_BASE + "/player/" + sid));
+                }
+            }
+        }
+        int totalPages = 1;
+        Matcher tpM = Pattern.compile("\"totalPages\"\\s*:\\s*(\\d+)").matcher(html);
+        if (tpM.find()) {
+            try { totalPages = Math.max(1, Integer.parseInt(tpM.group(1))); } catch (Exception ignored) {}
+        }
+        return Map.of("source", "hongguo", "page", page, "totalPages", totalPages, "items", items);
+    }
+
+    private MovieDetail getHongguoDetail(String rawIdOrUrl) throws Exception {
+        String seriesId = parseHongguoSeriesId(rawIdOrUrl);
+        if (seriesId.isEmpty()) {
+            throw new IllegalArgumentException("Không nhận diện được series_id Hồng Quả: " + rawIdOrUrl);
+        }
+
+        // Prefer OpenHongguo App API (full episode list + CENC decryptable MP4 stream)
+        try {
+            SeriesModels.Series s = hongguoClient.getSeries(seriesId);
+            Page<SeriesModels.Episode> epPage = hongguoClient.listEpisodes(seriesId, "");
+            if (s != null && epPage != null && epPage.items() != null && !epPage.items().isEmpty()) {
+                String seriesTitle = (s.title() != null && !s.title().isBlank()) ? s.title() : ("Hongguo " + seriesId);
+                CompletableFuture<MovieDetail> mirrorFut = CompletableFuture.supplyAsync(
+                        () -> findAnyMirrorMatchByTitle(seriesTitle), jobManagerExecutor);
+
+                Path movieFolder = khoPhimRoot().resolve(sanitizeFileName(seriesTitle));
+                List<EpisodeItem> appEps = new ArrayList<>();
+                for (SeriesModels.Episode ep : epPage.items()) {
+                    int idx = ep.index() > 0 ? ep.index() : (appEps.size() + 1);
+                    String epName = (ep.title() != null && !ep.title().isBlank())
+                            ? ep.title()
+                            : ("Tập " + String.format(Locale.ROOT, "%02d", idx));
+                    boolean dl = isEpisodeDownloaded(movieFolder, epName, idx);
+                    appEps.add(new EpisodeItem(
+                            idx, epName, ep.id(),
+                            "/api/hongguo/stream/" + ep.id(),
+                            "/api/hongguo/playback/" + ep.id(),
+                            "mp4",
+                            ep.durationMs() > 0 ? ep.durationMs() / 1000L : 0,
+                            dl
+                    ));
+                }
+
+                List<ServerGroup> servers = new ArrayList<>();
+                servers.add(new ServerGroup("🍅 Hồng Quả App (Xem & Tải CENC)", appEps));
+
+                String cover = s.coverUrl() != null ? s.coverUrl() : "";
+                try {
+                    MovieDetail mDetail = mirrorFut.get(10, TimeUnit.SECONDS);
+                    if (mDetail != null && !mDetail.servers().isEmpty()) {
+                        for (ServerGroup sg : mDetail.servers()) {
+                            servers.add(new ServerGroup("⚡ Kho M3U8 · " + sg.serverName(), sg.episodes()));
+                        }
+                        if (cover.isBlank() && mDetail.posterUrl() != null && !mDetail.posterUrl().isBlank()) {
+                            cover = mDetail.posterUrl();
+                        }
+                    }
+                } catch (Exception ignored) {}
+
+                String epTot = String.valueOf(Math.max(s.episodeCount(), appEps.size()));
+                return new MovieDetail(
+                        "hongguo", "ohg:" + seriesId, seriesTitle,
+                        s.category() != null && !s.category().isBlank() ? s.category() : "Hồng Quả App",
+                        cover,
+                        s.contentType() != null ? s.contentType() : "",
+                        appEps.size() + " tập", epTot,
+                        s.summary() != null ? s.summary() : "",
+                        HONGGUO_BASE + "/player/" + seriesId,
+                        servers
+                );
+            }
+        } catch (Exception e) {
+            appLog.warn("MovieRepo", "OpenHongguo detail fallback web: " + e.getMessage());
+        }
+
+        String playerHtml = getText(HONGGUO_BASE + "/player/" + seriesId, HONGGUO_HEADERS);
+        String title = "";
+        String cover = "";
+        String desc = "";
+        int totalEp = 0;
+        Matcher ecM = Pattern.compile("\"episode_cnt\"\\s*:\\s*(\\d+)").matcher(playerHtml);
+        if (ecM.find()) totalEp = Integer.parseInt(ecM.group(1));
+
+        // Parse open episodes (v1_...) from JSON-LD inside player page
+        Map<Integer, String> openVids = new TreeMap<>();
+        Matcher ldM = Pattern.compile("<script[^>]*type=[\"']application/ld\\+json[\"'][^>]*>(.*?)</script>",
+                Pattern.CASE_INSENSITIVE | Pattern.DOTALL).matcher(playerHtml);
+        while (ldM.find()) {
+            try {
+                JsonNode root = mapper.readTree(ldM.group(1));
+                List<JsonNode> nodes = new ArrayList<>();
+                collectJsonNodes(root, nodes);
+                for (JsonNode nd : nodes) {
+                    String tp = nd.path("@type").asText("");
+                    if ("VideoObject".equals(tp)) {
+                        if (title.isBlank() && !nd.path("name").asText("").isBlank()) {
+                            title = nd.path("name").asText("").replaceAll("\\s*第1集.*$", "").trim();
+                        }
+                        if (cover.isBlank()) {
+                            if (nd.path("thumbnailUrl").isArray() && !nd.path("thumbnailUrl").isEmpty()) {
+                                cover = nd.path("thumbnailUrl").get(0).asText("");
+                            } else if (nd.path("image").isTextual()) {
+                                cover = nd.path("image").asText("");
+                            }
+                        }
+                        if (desc.isBlank()) desc = nd.path("description").asText("");
+                        Matcher cuM = Pattern.compile("/video/public/(v1_[A-Za-z0-9_-]+)/").matcher(nd.path("contentUrl").asText(""));
+                        if (cuM.find()) openVids.putIfAbsent(1, cuM.group(1));
+                    } else if ("TVEpisode".equals(tp)) {
+                        String u = nd.path("url").asText(nd.path("@id").asText(""));
+                        Matcher vm = Pattern.compile("/player/\\d+/(v1_[A-Za-z0-9_-]+)").matcher(u);
+                        int epN = nd.path("episodeNumber").asInt(0);
+                        if (vm.find() && epN > 0) openVids.put(epN, vm.group(1));
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+
+        if (title.isBlank()) title = extractTitleFromWebHtml(playerHtml, HONGGUO_BASE + "/player/" + seriesId);
+        if (title.isBlank() || "红果短剧".equals(title) || cover.isBlank() || totalEp == 0) {
+            try {
+                String detHtml = getText(HONGGUO_BASE + "/detail?series_id=" + seriesId, HONGGUO_HEADERS);
+                String t2 = extractTitleFromWebHtml(detHtml, HONGGUO_BASE + "/detail?series_id=" + seriesId);
+                if (!t2.isBlank()) title = t2;
+                if (cover.isBlank()) {
+                    Matcher cm = Pattern.compile("\"series_cover\"\\s*:\\s*\"([^\"]+)\"").matcher(detHtml.replace("\\\"", "\""));
+                    if (cm.find()) cover = cm.group(1).replace("\\u002F", "/").replace("\\/", "/");
+                }
+                if (totalEp == 0) {
+                    Matcher tm = Pattern.compile("\"episode_cnt\"\\s*:\\s*(\\d+)").matcher(detHtml.replace("\\\"", "\""));
+                    if (tm.find()) totalEp = Integer.parseInt(tm.group(1));
+                }
+            } catch (Exception ignored) {}
+        }
+        if (title.isBlank()) title = "Hongguo " + seriesId;
+
+        final String seriesTitle = title;
+        // Run MacCMS 5-mirror title lookup + Hongguo web open-episode MP4 resolution in parallel
+        CompletableFuture<MovieDetail> mirrorFut = CompletableFuture.supplyAsync(
+                () -> findAnyMirrorMatchByTitle(seriesTitle), jobManagerExecutor);
+
+        List<CompletableFuture<EpisodeItem>> openFuts = new ArrayList<>();
+        Path movieFolder = khoPhimRoot().resolve(sanitizeFileName(seriesTitle));
+        int count = 0;
+        for (Map.Entry<Integer, String> entry : openVids.entrySet()) {
+            if (count++ >= 10) break;
+            int epNum = entry.getKey();
+            String vid = entry.getValue();
+            openFuts.add(CompletableFuture.supplyAsync(() -> {
+                String mp4Url = resolveHongguoWebFallbackMp4(vid);
+                if (mp4Url.isBlank()) return null;
+                String epName = "Tập " + String.format(Locale.ROOT, "%02d", epNum);
+                boolean dl = isEpisodeDownloaded(movieFolder, epName, epNum);
+                return new EpisodeItem(epNum, epName, "tap-" + epNum, mp4Url, HONGGUO_BASE + "/player/" + seriesId + "/" + vid, "mp4", 0, dl);
+            }, jobManagerExecutor));
+        }
+
+        List<ServerGroup> servers = new ArrayList<>();
+        try {
+            MovieDetail mDetail = mirrorFut.get(14, TimeUnit.SECONDS);
+            if (mDetail != null && !mDetail.servers().isEmpty()) {
+                for (ServerGroup sg : mDetail.servers()) {
+                    servers.add(new ServerGroup("⚡ Kho M3U8 · " + sg.serverName(), sg.episodes()));
+                }
+                if (cover.isBlank() && mDetail.posterUrl() != null && !mDetail.posterUrl().isBlank()) {
+                    cover = mDetail.posterUrl();
+                }
+            }
+        } catch (Exception ignored) {}
+
+        List<EpisodeItem> openEps = new ArrayList<>();
+        for (CompletableFuture<EpisodeItem> f : openFuts) {
+            try {
+                EpisodeItem item = f.get(10, TimeUnit.SECONDS);
+                if (item != null) openEps.add(item);
+            } catch (Exception ignored) {}
+        }
+        if (!openEps.isEmpty()) {
+            openEps.sort(Comparator.comparingInt(EpisodeItem::index));
+            servers.add(new ServerGroup("🍎 Hồng Quả Web · Tập Mở (360p MP4)", openEps));
+        }
+
+        String epCur = openEps.isEmpty() ? "" : ("Mở " + openEps.size() + " tập");
+        String epTot = totalEp > 0 ? String.valueOf(totalEp) : (servers.isEmpty() ? "0" : String.valueOf(servers.get(0).episodes().size()));
+        return new MovieDetail(
+                "hongguo", "hg:" + seriesId, seriesTitle,
+                servers.isEmpty() ? "Chưa có tập mở hoặc gương M3U8 công khai" : "Hồng Quả Web + Kho M3U8",
+                cover, "", epCur, epTot, desc, HONGGUO_BASE + "/player/" + seriesId, servers
+        );
+    }
+
+    private String resolveHongguoWebFallbackMp4(String vid) {
+        try {
+            String body = "{\"item_id\":\"" + vid.replace("\"", "") + "\"}";
+            HttpRequest req = HttpRequest.newBuilder(URI.create(HONGGUO_BASE + "/api/video/protected/fallback-play-info"))
+                    .header("User-Agent", USER_AGENT)
+                    .header("Referer", HONGGUO_BASE + "/")
+                    .header("Accept", "application/json")
+                    .header("Content-Type", "application/json")
+                    .timeout(Duration.ofSeconds(10))
+                    .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
+                    .build();
+            HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (resp.statusCode() < 400) {
+                JsonNode root = mapper.readTree(resp.body());
+                return root.path("main_url").asText("");
+            }
+        } catch (Exception ignored) {}
+        return "";
+    }
+
+    private MovieDetail findAnyMirrorMatchByTitle(String extractedTitle) {
+        if (extractedTitle == null || extractedTitle.isBlank()) return null;
         List<String> queries = buildTitleSearchQueries(extractedTitle);
         for (String q : queries) {
-            MovieDetail match = findStrongMacCmsMatch(LZ_API, q, extractedTitle);
-            if (match != null) return match;
-            match = findStrongMacCmsMatch(FF_API, q, extractedTitle);
-            if (match != null) return match;
+            List<CompletableFuture<MovieDetail>> futs = ALL_MACCMS_APIS.stream()
+                    .map(api -> CompletableFuture.supplyAsync(() -> findStrongMacCmsMatch(api, q, extractedTitle), jobManagerExecutor))
+                    .toList();
+            MovieDetail best = null;
+            for (CompletableFuture<MovieDetail> f : futs) {
+                try {
+                    MovieDetail match = f.get(12, TimeUnit.SECONDS);
+                    if (match != null && !match.servers().isEmpty()) {
+                        int eps = match.servers().get(0).episodes().size();
+                        int bestEps = (best == null || best.servers().isEmpty()) ? -1 : best.servers().get(0).episodes().size();
+                        if (best == null || eps > bestEps) best = match;
+                    }
+                } catch (Exception ignored) {}
+            }
+            if (best != null) return best;
         }
 
         // Secondary fallback: try KKPhim search by title
@@ -870,14 +1373,41 @@ public class MovieRepoService {
                 }
             } catch (Exception ignored) {}
         }
+        return null;
+    }
 
-        String host = "";
-        try { host = URI.create(singleUrl).getHost(); } catch (Exception ignored) {}
-        throw new IllegalArgumentException(
-                "Đã đọc tên phim «" + extractedTitle + "» từ trang web"
-                        + (host != null && !host.isBlank() ? " (" + host + ")" : "")
-                        + ", nhưng kho M3U8 chưa có bản mirror của bộ này và yt-dlp chưa hỗ trợ tải trực tiếp từ trang này. "
-                        + "Hãy thử tìm theo tên ngắn hơn trong tab 🍎 Hồng Quả hoặc 🌏 Kho TQ.");
+    private static void collectJsonNodes(JsonNode node, List<JsonNode> out) {
+        if (node == null || node.isMissingNode() || node.isNull()) return;
+        if (node.isArray()) {
+            for (JsonNode c : node) collectJsonNodes(c, out);
+        } else if (node.isObject()) {
+            out.add(node);
+            node.fields().forEachRemaining(e -> collectJsonNodes(e.getValue(), out));
+        }
+    }
+
+    static String extractJsonArrayAfterKey(String html, String key) {
+        if (html == null) return null;
+        int idx = html.indexOf("\"" + key + "\"");
+        if (idx < 0) return null;
+        int start = html.indexOf('[', idx);
+        if (start < 0) return null;
+        int depth = 0;
+        boolean inStr = false;
+        boolean esc = false;
+        for (int k = start; k < html.length(); k++) {
+            char c = html.charAt(k);
+            if (esc) { esc = false; continue; }
+            if (c == '\\') { esc = true; continue; }
+            if (c == '"') { inStr = !inStr; continue; }
+            if (inStr) continue;
+            if (c == '[') depth++;
+            else if (c == ']') {
+                depth--;
+                if (depth == 0) return html.substring(start, k + 1);
+            }
+        }
+        return null;
     }
 
     public static String extractTitleFromWebHtml(String html, String targetUrl) {
@@ -1086,13 +1616,30 @@ public class MovieRepoService {
         if (url.isEmpty()) throw new IllegalArgumentException("Tập phim không có URL tải.");
         Files.deleteIfExists(partMp4);
 
+        if (url.startsWith("/api/hongguo/stream/")) {
+            String localStreamUrl = "http://127.0.0.1:" + serverPort + url + "?download=true";
+            HttpRequest req = HttpRequest.newBuilder(URI.create(localStreamUrl))
+                    .timeout(Duration.ofMinutes(5))
+                    .GET()
+                    .build();
+            HttpResponse<Path> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofFile(partMp4));
+            if (resp.statusCode() >= 400 || !Files.exists(partMp4) || Files.size(partMp4) < 10_000L) {
+                Files.deleteIfExists(partMp4);
+                throw new IllegalStateException("Tải stream Hồng Quả thất bại (HTTP " + resp.statusCode() + ")");
+            }
+            Files.move(partMp4, finalMp4, StandardCopyOption.REPLACE_EXISTING);
+            return;
+        }
+
         boolean useDirectFfmpeg = "m3u8".equalsIgnoreCase(spec.type()) || "mp4".equalsIgnoreCase(spec.type())
                 || isDirectStreamUrl(url);
 
         if (useDirectFfmpeg) {
+            String extraRef = (url.contains("qznovelvod.com") || url.contains("hongguoduanju.com"))
+                    ? "Referer: https://hongguoduanju.com/\r\n" : "";
             List<String> copyCmd = List.of(
-                    props.getFfmpegPath(), "-y",
-                    "-headers", "User-Agent: " + USER_AGENT + "\r\n",
+                    resolveFfmpeg(), "-y",
+                    "-headers", "User-Agent: " + USER_AGENT + "\r\n" + extraRef,
                     "-i", url,
                     "-c", "copy", "-bsf:a", "aac_adtstoasc",
                     "-movflags", "+faststart",
@@ -1103,8 +1650,8 @@ public class MovieRepoService {
                 if (job.cancelled) throw new InterruptedException("Đã dừng");
                 Files.deleteIfExists(partMp4);
                 List<String> fallbackCmd = List.of(
-                        props.getFfmpegPath(), "-y",
-                        "-headers", "User-Agent: " + USER_AGENT + "\r\n",
+                        resolveFfmpeg(), "-y",
+                        "-headers", "User-Agent: " + USER_AGENT + "\r\n" + extraRef,
                         "-i", url,
                         "-c:v", "copy", "-c:a", "aac",
                         "-movflags", "+faststart",
@@ -1122,7 +1669,7 @@ public class MovieRepoService {
                 case "1080" -> "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080]/best";
                 default -> "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best";
             };
-            Path ffmpegParent = Paths.get(props.getFfmpegPath()).toAbsolutePath().normalize().getParent();
+            Path ffmpegParent = Paths.get(resolveFfmpeg()).toAbsolutePath().normalize().getParent();
             List<String> cmd = new ArrayList<>(List.of(
                     ytDlp.toString(),
                     "--no-warnings", "--no-playlist",
@@ -1226,14 +1773,14 @@ public class MovieRepoService {
             Files.writeString(listFile, sb.toString(), StandardCharsets.UTF_8);
 
             List<String> copyCmd = List.of(
-                    props.getFfmpegPath(), "-y",
+                    resolveFfmpeg(), "-y",
                     "-f", "concat", "-safe", "0", "-i", listFile.toString(),
                     "-c", "copy", "-movflags", "+faststart", outFile.toString()
             );
             ProcessResult r = runProcessSimple(copyCmd);
             if (r.exitCode != 0 || !Files.exists(outFile)) {
                 List<String> recodeCmd = List.of(
-                        props.getFfmpegPath(), "-y",
+                        resolveFfmpeg(), "-y",
                         "-f", "concat", "-safe", "0", "-i", listFile.toString(),
                         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast",
                         "-c:a", "aac", "-movflags", "+faststart", outFile.toString()
@@ -1302,19 +1849,82 @@ public class MovieRepoService {
         if (imageUrl == null || (!imageUrl.startsWith("https://") && !imageUrl.startsWith("http://"))) {
             throw new IllegalArgumentException("URL ảnh không hợp lệ.");
         }
+        PosterPayload cached = posterCache.get(imageUrl);
+        if (cached != null) return cached;
+
         HttpRequest.Builder rb = HttpRequest.newBuilder(URI.create(imageUrl))
                 .header("User-Agent", USER_AGENT)
                 .timeout(Duration.ofSeconds(10))
                 .GET();
         if (imageUrl.contains("hdslb.com") || imageUrl.contains("bilibili.com")) {
             rb.header("Referer", "https://www.bilibili.com/");
+        } else if (imageUrl.contains("byteimg.com") || imageUrl.contains("hongguoduanju.com")) {
+            rb.header("Referer", "https://hongguoduanju.com/");
         }
         HttpResponse<byte[]> resp = httpClient.send(rb.build(), HttpResponse.BodyHandlers.ofByteArray());
         if (resp.statusCode() >= 400 || resp.body() == null || resp.body().length == 0) {
             throw new NoSuchElementException("Không tải được ảnh bìa (" + resp.statusCode() + ")");
         }
         String ct = resp.headers().firstValue("Content-Type").orElse("image/jpeg");
-        return new PosterPayload(resp.body(), ct);
+        byte[] bytes = resp.body();
+
+        if (ct.toLowerCase(Locale.ROOT).contains("heic")
+                || ct.toLowerCase(Locale.ROOT).contains("heif")
+                || imageUrl.toLowerCase(Locale.ROOT).contains(".heic")
+                || imageUrl.toLowerCase(Locale.ROOT).contains(".heif")) {
+            byte[] jpg = convertHeicToJpeg(bytes);
+            if (jpg != null && jpg.length > 0) {
+                bytes = jpg;
+                ct = "image/jpeg";
+            }
+        }
+        PosterPayload payload = new PosterPayload(bytes, ct);
+        posterCache.put(imageUrl, payload);
+        return payload;
+    }
+
+    private String resolveFfmpeg() {
+        List<String> candidates = new ArrayList<>();
+        if (props.getFfmpegPath() != null && !props.getFfmpegPath().isBlank()) {
+            candidates.add(props.getFfmpegPath().trim());
+        }
+        candidates.add("D:/Project/GUI KHACH - CineMac AI Studio v2.9.7/GUI KHACH - CineMac AI Studio v2.9.7/bin/ffmpeg.exe");
+        candidates.add("./du_lieu/tools/ffmpeg.exe");
+        candidates.add("ffmpeg");
+        for (String c : candidates) {
+            if ("ffmpeg".equals(c) || Files.isRegularFile(Paths.get(c))) return c;
+        }
+        return "ffmpeg";
+    }
+
+    private byte[] convertHeicToJpeg(byte[] heicBytes) {
+        Path tmpIn = null;
+        Path tmpOut = null;
+        try {
+            tmpIn = Files.createTempFile("hg_poster_", ".heic");
+            tmpOut = Files.createTempFile("hg_poster_", ".jpg");
+            Files.write(tmpIn, heicBytes);
+            Process p = new ProcessBuilder(
+                    resolveFfmpeg(), "-y",
+                    "-i", tmpIn.toString(),
+                    "-frames:v", "1", "-update", "1", "-q:v", "4",
+                    tmpOut.toString()
+            ).redirectErrorStream(true).start();
+            p.getInputStream().readAllBytes();
+            boolean finished = p.waitFor(8, TimeUnit.SECONDS);
+            if (!finished) {
+                p.destroyForcibly();
+                return null;
+            }
+            if (p.exitValue() == 0 && Files.isRegularFile(tmpOut) && Files.size(tmpOut) > 0) {
+                return Files.readAllBytes(tmpOut);
+            }
+        } catch (Exception ignored) {
+        } finally {
+            try { if (tmpIn != null) Files.deleteIfExists(tmpIn); } catch (Exception ignored) {}
+            try { if (tmpOut != null) Files.deleteIfExists(tmpOut); } catch (Exception ignored) {}
+        }
+        return null;
     }
 
     private Path resolveYtDlp() {
@@ -1416,7 +2026,7 @@ public class MovieRepoService {
 
     private static boolean isDirectStreamUrl(String url) {
         String lower = url.toLowerCase(Locale.ROOT);
-        return lower.contains(".m3u8") || lower.endsWith(".mp4") || lower.contains(".mp4?");
+        return lower.contains(".m3u8") || lower.endsWith(".mp4") || lower.contains(".mp4?") || lower.contains("mime_type=video_mp4");
     }
 
     private static String normalizeImgUrl(String raw, String cdnBase) {

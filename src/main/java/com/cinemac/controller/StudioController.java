@@ -173,6 +173,7 @@ public class StudioController {
         s.setLogoY(Math.max(0, Math.min(90, s.getLogoY())));
         double delay = Double.isFinite(s.getLogoDelaySec()) && s.getLogoDelaySec() >= 0 ? s.getLogoDelaySec() : 0.0;
         s.setLogoDelaySec(delay);
+        s.setExternalWatchDir(s.getExternalWatchDir() != null ? s.getExternalWatchDir().trim() : "");
         return s;
     }
 
@@ -337,6 +338,40 @@ public class StudioController {
         }
     }
 
+    @PostMapping("/jobs/sync-folder")
+    public Map<String, Object> syncExternalFolder(@RequestBody(required = false) Map<String, String> body) {
+        String raw = body != null && body.get("path") != null ? body.get("path").trim() : settings.getExternalWatchDir();
+        String normDir = "";
+        if (raw != null && !raw.isBlank()) {
+            Path p = Paths.get(raw).toAbsolutePath().normalize();
+            if (!Files.isDirectory(p)) {
+                throw new IllegalArgumentException("Thư mục đồng bộ không tồn tại: " + raw);
+            }
+            normDir = p.toString();
+            String prefixKey = normalizePathKey(normDir);
+            dismissedPaths.removeIf(k -> k.startsWith(prefixKey));
+            saveDismissedPaths();
+        }
+        settings.setExternalWatchDir(normDir);
+        saveSettings(settings);
+
+        int before = jobs.size();
+        scanLocalVideos();
+        List<VideoJob> current;
+        synchronized (jobs) {
+            current = new ArrayList<>(jobs.values());
+        }
+        int added = Math.max(0, current.size() - before);
+        appLog.info("Scan", normDir.isEmpty()
+                ? "Đã xóa liên kết thư mục đồng bộ ngoài."
+                : ("Đồng bộ thư mục ngoài '" + normDir + "': nạp thêm " + added + " video."));
+        return Map.of(
+                "externalWatchDir", normDir,
+                "addedCount", added,
+                "jobs", current
+        );
+    }
+
     @DeleteMapping("/jobs/{id}")
     public Map<String, Object> deleteJob(
             @PathVariable String id,
@@ -362,7 +397,11 @@ public class StudioController {
         }
         if (deleteFile && job.getInputPath() != null) {
             try {
-                Files.deleteIfExists(Paths.get(job.getInputPath()));
+                Path phimDir = Paths.get(props.getDataDir(), "phim").toAbsolutePath().normalize();
+                Path target = Paths.get(job.getInputPath()).toAbsolutePath().normalize();
+                if (target.startsWith(phimDir)) {
+                    Files.deleteIfExists(target);
+                }
             } catch (Exception ignored) {}
         }
         appLog.info("Queue", "Đã xóa video khỏi hàng đợi: " + job.getFileName() + " (ID: " + id + ")");
@@ -484,80 +523,102 @@ public class StudioController {
 
     private void scanLocalVideos() {
         Path phimDir = Paths.get(props.getDataDir(), "phim").toAbsolutePath().normalize();
-        if (!Files.isDirectory(phimDir)) {
-            return;
-        }
         Path outDir = Paths.get(props.getDataDir(), "xuat").toAbsolutePath().normalize();
         synchronized (jobs) {
             Set<String> existingPaths = new HashSet<>();
             for (VideoJob j : jobs.values()) {
                 if (j.getInputPath() != null) {
-                    existingPaths.add(Paths.get(j.getInputPath()).toAbsolutePath().normalize().toString().toLowerCase(Locale.ROOT));
+                    existingPaths.add(normalizePathKey(j.getInputPath()));
                 }
             }
-            List<Path> candidates;
-            try (Stream<Path> stream = Files.list(phimDir)) {
-                candidates = stream
-                        .filter(Files::isRegularFile)
-                        .filter(p -> isVideoFile(p.getFileName().toString()))
-                        .sorted(Comparator.comparing(p -> p.getFileName().toString()))
-                        .toList();
-            } catch (Exception e) {
-                appLog.warn("Scan", "Không quét được thư mục phim: " + e.getMessage());
-                return;
+            if (Files.isDirectory(phimDir)) {
+                scanDirectoryIntoJobs(phimDir, phimDir, outDir, existingPaths, 1, false);
             }
-            for (Path p : candidates) {
-                Path norm = p.toAbsolutePath().normalize();
-                String key = norm.toString().toLowerCase(Locale.ROOT);
-                if (existingPaths.contains(key) || dismissedPaths.contains(key)) {
-                    continue;
+            String ext = settings != null ? settings.getExternalWatchDir() : "";
+            if (ext != null && !ext.isBlank()) {
+                Path extDir = Paths.get(ext).toAbsolutePath().normalize();
+                if (Files.isDirectory(extDir) && !extDir.equals(phimDir) && !extDir.equals(outDir)) {
+                    scanDirectoryIntoJobs(extDir, extDir, outDir, existingPaths, 3, true);
                 }
-                String fileName = norm.getFileName().toString();
-                String id;
-                String displayName;
-                Matcher m = UPLOADED_PREFIX.matcher(fileName);
-                if (m.matches()) {
-                    id = m.group(1).toLowerCase(Locale.ROOT);
-                    displayName = m.group(2);
-                } else {
-                    id = shortSha256(fileName);
-                    displayName = fileName;
-                }
-                while (jobs.containsKey(id)) {
-                    id = UUID.randomUUID().toString().substring(0, 8);
-                }
+            }
+        }
+    }
 
-                VideoJob job = new VideoJob(id, displayName, norm.toString());
-                List<SubtitleSegment> checkpoint = translationService.loadCheckpoint(id);
-                if (!checkpoint.isEmpty()) {
-                    job.setSegments(checkpoint);
-                    job.setStatus("Đã khôi phục bản dịch (" + checkpoint.size() + " câu)");
-                    job.setProgress(65);
-                } else {
-                    int dot = fileName.lastIndexOf('.');
-                    String stem = dot > 0 ? fileName.substring(0, dot) : fileName;
-                    Path siblingSrt = phimDir.resolve(stem + ".srt");
-                    if (Files.isRegularFile(siblingSrt)) {
-                        try {
-                            String srtText = Files.readString(siblingSrt, StandardCharsets.UTF_8);
-                            List<SubtitleSegment> segs = subtitleService.parseSrt(srtText);
-                            if (!segs.isEmpty()) {
-                                job.setSegments(segs);
-                                job.setStatus("Đã nạp SRT (" + segs.size() + " câu)");
-                            }
-                        } catch (Exception ignored) {}
+    private void scanDirectoryIntoJobs(Path baseDir, Path sourceRoot, Path outDir,
+                                       Set<String> existingPaths, int maxDepth, boolean includeParentPrefix) {
+        List<Path> candidates;
+        try (Stream<Path> stream = Files.walk(baseDir, maxDepth)) {
+            candidates = stream
+                    .filter(Files::isRegularFile)
+                    .filter(p -> {
+                        String n = p.getFileName().toString();
+                        String lower = n.toLowerCase(Locale.ROOT);
+                        return !n.startsWith(".") && !lower.endsWith(".part.mp4") && isVideoFile(n);
+                    })
+                    .sorted(Comparator.comparing(Path::toString))
+                    .toList();
+        } catch (Exception e) {
+            appLog.warn("Scan", "Không quét được thư mục " + baseDir + ": " + e.getMessage());
+            return;
+        }
+        for (Path p : candidates) {
+            Path norm = p.toAbsolutePath().normalize();
+            String key = normalizePathKey(norm.toString());
+            if (existingPaths.contains(key) || dismissedPaths.contains(key)) {
+                continue;
+            }
+            String fileName = norm.getFileName().toString();
+            String id;
+            String displayName;
+            Matcher m = UPLOADED_PREFIX.matcher(fileName);
+            if (!includeParentPrefix && m.matches()) {
+                id = m.group(1).toLowerCase(Locale.ROOT);
+                displayName = m.group(2);
+            } else {
+                id = includeParentPrefix ? shortSha256(norm.toString()) : shortSha256(fileName);
+                displayName = fileName;
+                if (includeParentPrefix && norm.getParent() != null && !norm.getParent().equals(sourceRoot)) {
+                    String folder = norm.getParent().getFileName().toString();
+                    if (!fileName.startsWith(folder)) {
+                        displayName = folder + " - " + fileName;
                     }
                 }
-                Path dubbedOut = outDir.resolve(id + "_dubbed.mp4");
-                if (Files.isRegularFile(dubbedOut)) {
-                    job.setOutputPath(dubbedOut.toString());
-                    job.setProgress(100);
-                    job.setStatus("Hoàn thành xuất video");
-                }
-                jobs.put(id, job);
-                existingPaths.add(key);
-                appLog.info("Scan", "Đã nạp tự động video từ du_lieu/phim: " + displayName + " (ID: " + id + ")");
             }
+            while (jobs.containsKey(id)) {
+                id = UUID.randomUUID().toString().substring(0, 8);
+            }
+
+            VideoJob job = new VideoJob(id, displayName, norm.toString());
+            List<SubtitleSegment> checkpoint = translationService.loadCheckpoint(id);
+            if (!checkpoint.isEmpty()) {
+                job.setSegments(checkpoint);
+                job.setStatus("Đã khôi phục bản dịch (" + checkpoint.size() + " câu)");
+                job.setProgress(65);
+            } else {
+                int dot = fileName.lastIndexOf('.');
+                String stem = dot > 0 ? fileName.substring(0, dot) : fileName;
+                Path siblingSrt = norm.getParent().resolve(stem + ".srt");
+                if (Files.isRegularFile(siblingSrt)) {
+                    try {
+                        String srtText = Files.readString(siblingSrt, StandardCharsets.UTF_8);
+                        List<SubtitleSegment> segs = subtitleService.parseSrt(srtText);
+                        if (!segs.isEmpty()) {
+                            job.setSegments(segs);
+                            job.setStatus("Đã nạp SRT (" + segs.size() + " câu)");
+                        }
+                    } catch (Exception ignored) {}
+                }
+            }
+            Path dubbedOut = outDir.resolve(id + "_dubbed.mp4");
+            if (Files.isRegularFile(dubbedOut)) {
+                job.setOutputPath(dubbedOut.toString());
+                job.setProgress(100);
+                job.setStatus("Hoàn thành xuất video");
+            }
+            jobs.put(id, job);
+            existingPaths.add(key);
+            appLog.info("Scan", "Đã nạp tự động video từ " + (includeParentPrefix ? "thư mục ngoài" : "du_lieu/phim")
+                    + ": " + displayName + " (ID: " + id + ")");
         }
     }
 

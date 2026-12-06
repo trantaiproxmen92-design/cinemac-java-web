@@ -46,6 +46,11 @@ public class MovieRepoController {
         return repoService.listKkPhimCategories();
     }
 
+    @GetMapping("/hongguo/categories")
+    public List<Map<String, String>> hongguoCategories() {
+        return repoService.listHongguoCategories();
+    }
+
     @GetMapping("/browse")
     public Map<String, Object> browse(
             @RequestParam(value = "source", defaultValue = "kkphim") String source,

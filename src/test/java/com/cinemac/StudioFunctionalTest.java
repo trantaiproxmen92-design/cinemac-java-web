@@ -847,7 +847,7 @@ class StudioFunctionalTest {
         ResponseEntity<List> sourcesRes = rest.getForEntity("/api/repo/sources", List.class);
         assertEquals(HttpStatus.OK, sourcesRes.getStatusCode());
         assertNotNull(sourcesRes.getBody());
-        assertTrue(sourcesRes.getBody().size() >= 20, "Should expose all 20+ Movie Repo sources");
+        assertTrue(sourcesRes.getBody().size() >= 25, "Should expose all 25+ Movie Repo sources");
 
         String fakeHongguoHtml = "{\"series_id\":\"7711747072818416665\",\"episode_cnt\":171,\"series_title\":\"废土黑作坊：从造一级弹开始第二季\"}";
         assertEquals("废土黑作坊：从造一级弹开始第二季",
@@ -858,18 +858,38 @@ class StudioFunctionalTest {
         assertFalse(com.cinemac.service.MovieRepoService.isStrongTitleMatch(
                 "废土黑作坊：从造一级弹开始第二季", "废土天灾，我觉醒采集术"));
 
-        // Hongguo (MacCMS lziapi t=46) browse + M3U8 detail
-        ResponseEntity<Map> hgRes = rest.getForEntity("/api/repo/browse?source=hongguo&page=1", Map.class);
+        assertEquals("7711747072818416665", com.cinemac.service.MovieRepoService.parseHongguoSeriesId(
+                "https://hongguoduanju.com/detail?series_id=7711747072818416665"));
+        assertEquals("7503745441910017049", com.cinemac.service.MovieRepoService.parseHongguoSeriesId(
+                "https://hongguoduanju.com/player/7503745441910017049/v1_abc"));
+
+        // Hongguo Official Web (cat:real-drama, rank:hot-drama, search) + Hybrid M3U8 Mirror & Open MP4 Detail
+        ResponseEntity<Map> hgRes = rest.getForEntity("/api/repo/browse?source=hongguo&listType=cat:real-drama&page=1", Map.class);
         assertEquals(HttpStatus.OK, hgRes.getStatusCode());
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> hgItems = (List<Map<String, Object>>) hgRes.getBody().get("items");
-        assertFalse(hgItems.isEmpty(), "Hongguo browse should return items");
-        ResponseEntity<Map> hgDet = rest.getForEntity(
-                "/api/repo/detail?source=hongguo&id=" + hgItems.get(0).get("id"), Map.class);
+        assertFalse(hgItems.isEmpty(), "Hongguo official web cat:real-drama should return items");
+        assertTrue(String.valueOf(hgItems.get(0).get("id")).startsWith("hg:"), "Official Hongguo items should carry hg: prefix");
+
+        ResponseEntity<Map> hgRankRes = rest.getForEntity("/api/repo/browse?source=hongguo&listType=rank:hot-drama&page=1", Map.class);
+        assertEquals(HttpStatus.OK, hgRankRes.getStatusCode());
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> hgRankItems = (List<Map<String, Object>>) hgRankRes.getBody().get("items");
+        assertFalse(hgRankItems.isEmpty(), "Hongguo rank:hot-drama should return items");
+
+        ResponseEntity<Map> hgDet = rest.getForEntity("/api/repo/detail?source=hongguo&id=hg:7503745441910017049", Map.class);
         assertEquals(HttpStatus.OK, hgDet.getStatusCode());
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> hgServers = (List<Map<String, Object>>) hgDet.getBody().get("servers");
-        assertFalse(hgServers.isEmpty(), "Hongguo detail should contain M3U8 server");
+        assertFalse(hgServers.isEmpty(), "Hongguo hybrid detail should include M3U8 mirror & open web MP4 servers");
+
+        ResponseEntity<Map> hgUrlInsp = rest.postForEntity("/api/repo/inspect-links",
+                Map.of("links", "https://hongguoduanju.com/detail?series_id=7711747072818416665"), Map.class);
+        assertEquals(HttpStatus.OK, hgUrlInsp.getStatusCode());
+        assertTrue(String.valueOf(hgUrlInsp.getBody().get("name")).contains("废土黑作坊"));
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> hgUrlServers = (List<Map<String, Object>>) hgUrlInsp.getBody().get("servers");
+        assertFalse(hgUrlServers.isEmpty(), "Hongguo detail URL inspect should resolve open web MP4 episodes");
 
         // NguonC browse + detail
         ResponseEntity<Map> ncRes = rest.getForEntity("/api/repo/browse?source=nguonc&page=1", Map.class);
@@ -894,6 +914,40 @@ class StudioFunctionalTest {
         List<Map<String, Object>> dyItems = (List<Map<String, Object>>) dyRes.getBody().get("items");
         assertFalse(dyItems.isEmpty(), "Douyin browse should return items");
         assertFalse(String.valueOf(dyItems.get(0).get("posterUrl")).isEmpty(), "Douyin items should include cover image");
+
+        // Baofeng & Subo fast MacCMS sources
+        for (String extraSrc : List.of("baofeng", "subo", "hongniu")) {
+            ResponseEntity<Map> exRes = rest.getForEntity("/api/repo/browse?source=" + extraSrc + "&page=1", Map.class);
+            assertEquals(HttpStatus.OK, exRes.getStatusCode());
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> exItems = (List<Map<String, Object>>) exRes.getBody().get("items");
+            assertFalse(exItems.isEmpty(), extraSrc + " browse should return items");
+        }
+
+        // External sync folder (/api/jobs/sync-folder)
+        Path extRoot = Files.createDirectories(workDir.resolve("ext_sync_root"));
+        Path extSub = Files.createDirectories(extRoot.resolve("Bo_Moi"));
+        Path extVid = extSub.resolve("Tap_01.mp4");
+        runFfmpeg("-f", "lavfi", "-i", "testsrc=size=320x240:rate=15:d=2",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", extVid.toString());
+        ResponseEntity<Map> syncRes = rest.postForEntity("/api/jobs/sync-folder",
+                Map.of("path", extRoot.toString()), Map.class);
+        assertEquals(HttpStatus.OK, syncRes.getStatusCode());
+        assertTrue(((Number) syncRes.getBody().get("addedCount")).intValue() >= 1);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> syncedJobs = (List<Map<String, Object>>) syncRes.getBody().get("jobs");
+        Map<String, Object> matchedExtJob = syncedJobs.stream()
+                .filter(j -> String.valueOf(j.get("fileName")).contains("Bo_Moi - Tap_01.mp4"))
+                .findFirst()
+                .orElse(null);
+        assertNotNull(matchedExtJob, "External folder video should appear in queue with series folder prefix");
+        // Removing from queue (even with deleteFile=true) must NOT delete external user file outside du_lieu/phim
+        rest.delete("/api/jobs/" + matchedExtJob.get("id") + "?deleteFile=true");
+        assertTrue(Files.exists(extVid), "External file outside du_lieu/phim must remain safe on disk");
+        // Clear externalWatchDir cleanly
+        ResponseEntity<Map> clearSync = rest.postForEntity("/api/jobs/sync-folder", Map.of("path", ""), Map.class);
+        assertEquals(HttpStatus.OK, clearSync.getStatusCode());
 
         // 1. Live KKPhim categories + browse + detail
         ResponseEntity<List> catsRes = rest.getForEntity("/api/repo/categories", List.class);

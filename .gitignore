@@ -22,6 +22,7 @@ du_lieu/kho_phim/*
 du_lieu/tools/*
 !du_lieu/tools/.gitkeep
 du_lieu/piper_venv/
+du_lieu/hongguo_anonymous.json
 *.exe
 *.mp4
 *.mkv

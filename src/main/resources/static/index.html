@@ -890,6 +890,28 @@
         <option value="hoat-hinh">Hoạt Hình</option>
         <option value="tv-shows">TV Shows</option>
       </select>
+      <select id="repoHongguoMode" style="width:225px;display:none;" onchange="document.getElementById('repoCategory').value='';repoPage=1;browseRepo()">
+        <option value="ohg:discover:short">🎬 Hồng Quả App: Người Đóng (Live)</option>
+        <option value="ohg:rank">🔥 Hồng Quả App: Bảng Xếp Hạng</option>
+        <option value="ohg:new">🆕 Hồng Quả App: Mới Ra Mắt</option>
+        <option value="ohg:discover:comic">📖 Hồng Quả App: Mạn Kịch (Motion)</option>
+        <option value="ohg:discover:film">🎞 Hồng Quả App: Điện Ảnh</option>
+        <option value="ohg:discover:classic">🏛 Hồng Quả App: Kinh Điển</option>
+        <option value="ohg:discover">🍅 Hồng Quả App: Khám Phá (Recommend)</option>
+        <option value="ohg:filter:short_play">🎭 Hồng Quả App: Lọc ShortPlay</option>
+        <option value="ohg:filter:comic_series">🎨 Hồng Quả App: Lọc Comic</option>
+        <option value="ohg:filter:ai_series">🤖 Hồng Quả App: Lọc AI Series</option>
+        <option value="cat:real-drama">🌐 Web Hồng Quả: Người Đóng</option>
+        <option value="cat:ai-drama">🌐 Web Hồng Quả: Phim AI</option>
+        <option value="cat:comic-drama">🌐 Web Hồng Quả: Hoạt Hình</option>
+        <option value="rank:hot-drama">🌐 Web Hot Tổng Hợp</option>
+        <option value="rank:hot-real-drama">🌐 Web Hot Người Đóng</option>
+        <option value="rank:hot-ai-drama">🌐 Web Hot Phim AI</option>
+        <option value="rank:hot-comic-drama">🌐 Web Hot Hoạt Hình</option>
+        <option value="mirror:short">⚡ Kho M3U8 Sảng Văn (Hồng Ngưu)</option>
+        <option value="mirror:aimanga">⚡ Kho M3U8 AI Mạn Kịch</option>
+        <option value="mirror:baofeng">⚡ Kho M3U8 Bạo Phong (174K+)</option>
+      </select>
       <select id="repoCategory" style="width:135px" onchange="repoPage=1;browseRepo()">
         <option value="">Tất cả thể loại</option>
       </select>
@@ -950,16 +972,32 @@
               <option value="6">6 luồng</option>
             </select>
           </div>
+          <div id="repoVideoWrap" style="display:none;flex-direction:column;gap:4px;background:#000;border:1px solid var(--border);border-radius:6px;padding:6px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:#93c5fd;">
+              <span id="repoVideoTitle">Đang phát...</span>
+              <button type="button" class="btn btn-sm" onclick="closeRepoVideo()">✕ Đóng</button>
+            </div>
+            <video id="repoVideoPlayer" controls playsinline style="width:100%;max-height:230px;border-radius:4px;background:#000;"></video>
+            <div id="repoVideoErr" style="display:none;font-size:11px;color:#fca5a5;"></div>
+          </div>
           <div class="row" style="gap:5px;flex-wrap:wrap;">
             <button type="button" class="btn btn-sm btn-primary" onclick="selectAllRepoEps()">☑ Chọn Hết</button>
             <button type="button" class="btn btn-sm" onclick="selectMissingRepoEps()">🆕 Chưa Tải</button>
             <button type="button" class="btn btn-sm" onclick="clearRepoEps()">☐ Bỏ Chọn</button>
+            <button type="button" class="btn btn-sm btn-amber" onclick="playSelectedRepoEp()" title="Xem trực tiếp tập đầu tiên đang chọn">▶ Xem Tập</button>
             <label style="font-size:11px;margin-left:auto;"><input type="checkbox" id="repoSubfolder" checked /> Tạo thư mục riêng</label>
           </div>
           <div id="repoEpisodeGrid" class="repo-ep-grid"></div>
           <button type="button" id="repoStartDlBtn" class="btn btn-green" style="justify-content:center;padding:8px;font-weight:700;" onclick="startBatchRepoDownload()">⬇ TẢI NGAY ĐÃ CHỌN (0 TẬP)</button>
         </div>
       </div>
+    </div>
+
+    <!-- External Watch Folder Sync Bar -->
+    <div style="display:flex;gap:6px;align-items:center;background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:5px 10px;flex-wrap:wrap;">
+      <span style="font-size:11px;font-weight:700;color:#93c5fd;white-space:nowrap;">📂 Thư mục đồng bộ ngoài:</span>
+      <input id="externalWatchDirInput" placeholder="Dán đường dẫn thư mục tải từ app ngoài (vd: C:\Users\...\Videos) để tự nạp sang hàng đợi Studio..." style="flex:1;min-width:220px;" />
+      <button type="button" class="btn btn-sm btn-primary" onclick="syncExternalWatchDir()">🔄 Lưu &amp; Quét Vào Hàng Đợi</button>
     </div>
 
     <!-- Bottom: Active Downloads & Local Files -->
@@ -1572,6 +1610,8 @@
         if (!res.ok) return;
         const s = await res.json();
         document.getElementById('subtitleMode').value = s.subtitleMode || 'kep_v5';
+        const extDirEl = document.getElementById('externalWatchDirInput');
+        if (extDirEl) extDirEl.value = s.externalWatchDir || '';
         document.getElementById('whisperModel').value = s.whisperModel || 'large-v3-turbo';
         document.getElementById('vadEnabled').checked = s.vadEnabled !== false;
         document.getElementById('aiProvider').value = s.aiProvider || 'aistudio_web';
@@ -1751,7 +1791,8 @@
         watermarkEnabled: document.getElementById('watermarkEnabled').checked,
         watermarkText: document.getElementById('watermarkText').value,
         watermarkColor: document.getElementById('watermarkColor').value,
-        watermarkMode: document.getElementById('watermarkMode').value
+        watermarkMode: document.getElementById('watermarkMode').value,
+        externalWatchDir: (document.getElementById('externalWatchDirInput')?.value || '').trim()
       };
       try {
         const res = await fetch('/api/settings', {
@@ -2520,6 +2561,9 @@
       { id: 'youtube', label: '▶ YouTube' },
       { id: 'acfun', label: '🅰 AcFun' },
       { id: 'hongguo', label: '🍎 Hồng Quả (Ngắn Tập)' },
+      { id: 'hongniu', label: '🐂 Hồng Ngưu Ngắn Tập' },
+      { id: 'baofeng', label: '⚡ Bạo Phong (174K+)' },
+      { id: 'subo', label: '🚀 Tốc Bá Ngắn Tập' },
       { id: 'dramabox', label: '📱 DramaBox' },
       { id: 'aimanga', label: '🤖 AI Mạn Kịch' },
       { id: 'iqiyi', label: '🟩 iQIYI' },
@@ -2574,6 +2618,9 @@
       } catch (_) {}
     }
 
+    let repoKkCategories = null;
+    let repoHgCategories = null;
+
     function switchAppWorkspace(mode) {
       const isRepo = mode === 'repo';
       document.getElementById('studioWorkspace').style.display = isRepo ? 'none' : 'grid';
@@ -2591,19 +2638,32 @@
       }
     }
 
-    async function loadRepoCategories() {
-      repoCategoriesLoaded = true;
-      try {
-        const res = await fetch('/api/repo/categories');
-        if (!res.ok) return;
-        const cats = await res.json();
-        const sel = document.getElementById('repoCategory');
+    async function loadRepoCategories(forSource) {
+      const target = forSource || (repoSource === 'hongguo' ? 'hongguo' : 'kkphim');
+      if (target === 'kkphim') repoCategoriesLoaded = true;
+      const sel = document.getElementById('repoCategory');
+      const renderList = (list) => {
         sel.innerHTML = '<option value="">Tất cả thể loại</option>';
-        for (const c of cats) {
+        for (const c of (list || [])) {
           const opt = document.createElement('option');
           opt.value = c.slug;
           opt.textContent = c.name;
           sel.appendChild(opt);
+        }
+      };
+      try {
+        if (target === 'hongguo') {
+          if (!repoHgCategories) {
+            const res = await fetch('/api/repo/hongguo/categories');
+            if (res.ok) repoHgCategories = await res.json();
+          }
+          renderList(repoHgCategories || []);
+        } else {
+          if (!repoKkCategories) {
+            const res = await fetch('/api/repo/categories');
+            if (res.ok) repoKkCategories = await res.json();
+          }
+          renderList(repoKkCategories || []);
         }
       } catch (_) {}
     }
@@ -2617,10 +2677,16 @@
       }
       const isUrl = src === 'url';
       const hasKkFilters = (src === 'kkphim' || src === 'ophim');
+      const isHg = (src === 'hongguo');
       document.getElementById('repoDirectLinkBox').style.display = isUrl ? 'flex' : 'none';
       document.getElementById('repoGrid').style.display = isUrl ? 'none' : 'grid';
       document.getElementById('repoListType').style.display = hasKkFilters ? 'block' : 'none';
-      document.getElementById('repoCategory').style.display = hasKkFilters ? 'block' : 'none';
+      document.getElementById('repoCategory').style.display = (hasKkFilters || isHg) ? 'block' : 'none';
+      document.getElementById('repoHongguoMode').style.display = isHg ? 'block' : 'none';
+      document.getElementById('repoCategory').value = '';
+      if (hasKkFilters || isHg) {
+        loadRepoCategories(isHg ? 'hongguo' : 'kkphim');
+      }
       if (!isUrl) browseRepo();
     }
 
@@ -2679,7 +2745,9 @@
     }
 
     async function browseRepo() {
-      const listType = document.getElementById('repoListType').value;
+      const listType = repoSource === 'hongguo'
+        ? document.getElementById('repoHongguoMode').value
+        : document.getElementById('repoListType').value;
       const category = document.getElementById('repoCategory').value;
       const keyword = (document.getElementById('repoSearchInput').value || '').trim();
       const grid = document.getElementById('repoGrid');
@@ -2745,6 +2813,7 @@
     }
 
     function renderRepoDetail(d) {
+      closeRepoVideo();
       repoDetail = d;
       document.getElementById('repoDetailEmpty').style.display = 'none';
       document.getElementById('repoDetailBody').style.display = 'flex';
@@ -2781,17 +2850,84 @@
       return (repoDetail.servers[idx] && repoDetail.servers[idx].episodes) || [];
     }
 
+    function closeRepoVideo() {
+      const wrap = document.getElementById('repoVideoWrap');
+      const vid = document.getElementById('repoVideoPlayer');
+      const errEl = document.getElementById('repoVideoErr');
+      if (vid) { vid.pause(); vid.removeAttribute('src'); vid.load(); }
+      if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
+      if (wrap) wrap.style.display = 'none';
+    }
+
+    function playRepoEpisode(ep) {
+      if (!ep || !ep.url) return alert('Tập này chưa có đường dẫn phát trực tiếp.');
+      if (ep.url.includes('.m3u8') && !ep.url.startsWith('/api/hongguo/stream/')) {
+        return alert('Stream M3U8 cần tải về bằng nút ⬇ TẢI NGAY để xem hoặc đưa sang Studio.');
+      }
+      const wrap = document.getElementById('repoVideoWrap');
+      const vid = document.getElementById('repoVideoPlayer');
+      const titleEl = document.getElementById('repoVideoTitle');
+      const errEl = document.getElementById('repoVideoErr');
+      wrap.style.display = 'flex';
+      errEl.style.display = 'none';
+      errEl.textContent = '';
+      titleEl.textContent = (repoDetail && repoDetail.name ? repoDetail.name + ' · ' : '') + (ep.name || ('Tập ' + ep.index));
+      vid.onerror = () => {
+        const err = vid.error;
+        errEl.textContent = (err && err.code === 4)
+          ? 'Trình duyệt không giải mã được codec HEVC/bytevc1. Hãy bấm "⬇ TẢI NGAY" để tải về xem hoặc lồng tiếng.'
+          : 'Không thể phát video (MediaError code=' + (err ? err.code : '?') + ')';
+        errEl.style.display = 'block';
+      };
+      vid.src = ep.url;
+      vid.play().catch(() => {});
+    }
+
+    function playSelectedRepoEp() {
+      const eps = currentRepoEpisodes();
+      const chosen = eps.find(e => repoSelectedEpIndices.has(e.index)) || eps[0];
+      if (!chosen) return alert('Chưa có tập phim nào để xem.');
+      playRepoEpisode(chosen);
+    }
+
     function renderRepoEpisodes() {
       const eps = currentRepoEpisodes();
       const grid = document.getElementById('repoEpisodeGrid');
       grid.innerHTML = '';
+      if (!eps.length) {
+        grid.innerHTML = '<div style="grid-column:1/-1;color:#fca5a5;font-size:12px;padding:8px;">Bộ này hiện chưa có bản M3U8 công khai và chưa có tập mở miễn phí. Hãy thử tìm theo tên ngắn hơn ở Hồng Ngưu / Bạo Phong.</div>';
+        document.getElementById('repoEpSummary').innerText = 'Đã chọn: 0/0 tập';
+        document.getElementById('repoStartDlBtn').innerText = '⬇ TẢI NGAY ĐÃ CHỌN (0 TẬP)';
+        return;
+      }
       for (const ep of eps) {
         const b = document.createElement('button');
         b.type = 'button';
         b.className = 'repo-ep-btn'
           + (repoSelectedEpIndices.has(ep.index) ? ' selected' : '')
           + (ep.downloaded ? ' downloaded' : '');
-        b.textContent = ep.name || ('Tập ' + ep.index);
+        b.style.display = 'flex';
+        b.style.alignItems = 'center';
+        b.style.justifyContent = 'space-between';
+        b.style.gap = '4px';
+        const lbl = document.createElement('span');
+        lbl.style.overflow = 'hidden';
+        lbl.style.textOverflow = 'ellipsis';
+        lbl.textContent = ep.name || ('Tập ' + ep.index);
+        b.appendChild(lbl);
+        if (ep.url && (ep.url.startsWith('/api/hongguo/stream/') || ep.type === 'mp4')) {
+          const playSpan = document.createElement('span');
+          playSpan.textContent = '▶';
+          playSpan.title = 'Xem ngay tập này';
+          playSpan.style.fontSize = '10px';
+          playSpan.style.color = '#fbbf24';
+          playSpan.style.flexShrink = '0';
+          playSpan.onclick = (ev) => {
+            ev.stopPropagation();
+            playRepoEpisode(ep);
+          };
+          b.appendChild(playSpan);
+        }
         b.title = (ep.name || '') + (ep.downloaded ? ' (Đã có trong kho)' : '');
         b.onclick = () => {
           if (repoSelectedEpIndices.has(ep.index)) repoSelectedEpIndices.delete(ep.index);
@@ -2852,6 +2988,24 @@
         await fetch(`/api/repo/downloads/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
         await refreshRepoStatus();
       } catch (_) {}
+    }
+
+    async function syncExternalWatchDir() {
+      const path = (document.getElementById('externalWatchDirInput')?.value || '').trim();
+      setLog(path ? ('Đang quét & đồng bộ thư mục: ' + path) : 'Đang xóa liên kết thư mục đồng bộ ngoài...');
+      try {
+        const res = await fetch('/api/jobs/sync-folder', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path })
+        });
+        if (!res.ok) return setLog('Lỗi đồng bộ thư mục: ' + await readErrorMessage(res));
+        const d = await res.json();
+        await refreshJobs(true);
+        setLog(d.externalWatchDir
+          ? `Đã lưu & đồng bộ ${d.externalWatchDir} (+${d.addedCount} video mới vào hàng đợi Studio).`
+          : 'Đã gỡ liên kết thư mục đồng bộ ngoài.');
+      } catch (_) { setLog(OFFLINE_MSG); }
     }
 
     async function refreshRepoStatus() {

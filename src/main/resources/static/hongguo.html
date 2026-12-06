@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>openhongguo-web — Java 17 / Spring Boot 3</title>
+    <link rel="stylesheet" href="/hongguo.css" />
+</head>
+<body>
+<header class="topbar">
+    <div class="brand">
+        <span class="dot"></span>
+        <span>openhongguo-web</span>
+        <small>Java 17 · Spring Boot 3</small>
+    </div>
+    <div class="device-bar" id="deviceBar">
+        <span id="deviceStatus">Đang tải thiết bị...</span>
+        <button id="resetDeviceBtn" class="btn-secondary">Reset Device</button>
+    </div>
+</header>
+
+<main class="container">
+    <section class="search-panel">
+        <form id="searchForm" class="search-form">
+            <input id="searchInput" type="text" placeholder="Tìm短剧 (vd: 全球死考)..." autocomplete="off" />
+            <select id="filterSelect">
+                <option value="">Tất cả</option>
+                <option value="ShortPlay">Phim ngắn (ShortPlay)</option>
+                <option value="Comic">Comic</option>
+                <option value="AIComic">AI Comic</option>
+                <option value="Film">Phim (Film)</option>
+            </select>
+            <button type="submit" class="btn-primary">Tìm kiếm</button>
+        </form>
+        <div class="quick-tabs">
+            <button class="tab-btn active" data-action="discover">Khám phá</button>
+            <button class="tab-btn" data-action="rank">Bảng xếp hạng</button>
+            <button class="tab-btn" data-action="newReleases">Mới ra mắt</button>
+            <button class="tab-btn" data-action="categories">Danh mục</button>
+            <button class="tab-btn" data-action="hotSearch">Hot Search</button>
+        </div>
+    </section>
+
+    <section id="errorBanner" class="error-banner hidden"></section>
+
+    <section class="workspace">
+        <div class="list-pane">
+            <h2 id="listTitle">Kết quả</h2>
+            <div id="resultsGrid" class="cards-grid"></div>
+        </div>
+
+        <aside class="detail-pane" id="detailPane">
+            <h2>Chi tiết &amp; Playback</h2>
+            <div id="detailContent" class="detail-empty">
+                Chọn một series để xem danh sách tập, danmaku và resolve stream / CENC-AES-CTR key.
+            </div>
+        </aside>
+    </section>
+</main>
+
+<script src="/hongguo.js"></script>
+</body>
+</html>
