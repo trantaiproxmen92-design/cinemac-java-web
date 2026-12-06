@@ -859,6 +859,8 @@ public class MovieRepoService {
                         String epUrl = e.path("webpage_url").asText(e.path("url").asText(""));
                         if (epUrl.isEmpty() && !e.path("id").asText("").isEmpty() && singleUrl.contains("youtube")) {
                             epUrl = "https://www.youtube.com/watch?v=" + e.path("id").asText("");
+                        } else if (epUrl.isEmpty() && singleUrl.contains("bilibili")) {
+                            epUrl = singleUrl + (singleUrl.contains("?") ? "&p=" : "?p=") + idx;
                         }
                         if (epUrl.isEmpty()) continue;
                         long dur = Math.round(e.path("duration").asDouble(0));
@@ -1665,31 +1667,109 @@ public class MovieRepoService {
         } else {
             Path ytDlp = resolveYtDlp();
             String fmt = switch (quality) {
-                case "720" -> "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720]/best";
-                case "1080" -> "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080]/best";
-                default -> "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best";
+                case "720" -> "bestvideo[height<=720][vcodec^=avc][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720]/best";
+                case "1080" -> "bestvideo[height<=1080][vcodec^=avc][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080]/best";
+                default -> "bestvideo[vcodec^=avc][ext=mp4]+bestaudio[ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best";
             };
-            Path ffmpegParent = Paths.get(resolveFfmpeg()).toAbsolutePath().normalize().getParent();
-            List<String> cmd = new ArrayList<>(List.of(
-                    ytDlp.toString(),
-                    "--no-warnings", "--no-playlist",
-                    "-f", fmt,
-                    "--merge-output-format", "mp4",
-                    "-o", partMp4.toString()
-            ));
-            if (ffmpegParent != null && Files.isDirectory(ffmpegParent)) {
-                cmd.add("--ffmpeg-location");
-                cmd.add(ffmpegParent.toString());
-            }
-            cmd.add(url);
-            ProcessResult res = runTrackedProcess(job, cmd);
-            if (res.exitCode != 0 || !Files.exists(partMp4) || Files.size(partMp4) < 10_000L) {
-                throw new IllegalStateException("yt-dlp tải lỗi (mã " + res.exitCode + ")");
+            String partBaseName = partMp4.getFileName().toString().replaceFirst("\\.mp4\\.part$", "") + ".ytpart";
+            Path workDir = partMp4.getParent();
+            Path ytOutTemplate = workDir.resolve(partBaseName + ".%(ext)s");
+            Path expectedYtMp4 = workDir.resolve(partBaseName + ".mp4");
+            try {
+                cleanupYtPartFiles(workDir, partBaseName);
+                List<String> cmd = buildYtDlpDownloadCmd(ytDlp, fmt, ytOutTemplate, url);
+                ProcessResult res = runTrackedProcess(job, cmd);
+                Path producedFile = locateYtDlpOutput(workDir, partBaseName, expectedYtMp4, partMp4);
+
+                if ((res.exitCode != 0 || producedFile == null) && !job.cancelled && url.contains("bilibili.com")) {
+                    cleanupYtPartFiles(workDir, partBaseName);
+                    String fallbackFmt = "bestvideo[height<=720][vcodec^=avc]+bestaudio/best[height<=720]/best";
+                    res = runTrackedProcess(job, buildYtDlpDownloadCmd(ytDlp, fallbackFmt, ytOutTemplate, url));
+                    producedFile = locateYtDlpOutput(workDir, partBaseName, expectedYtMp4, partMp4);
+                }
+
+                if (res.exitCode != 0 || producedFile == null) {
+                    String errDetail = lastNonBlankLine(res.output);
+                    throw new IllegalStateException("yt-dlp tải lỗi (mã " + res.exitCode + ")" + (errDetail.isEmpty() ? "" : ": " + errDetail));
+                }
+                if (job.cancelled) throw new InterruptedException("Đã dừng");
+                Files.move(producedFile, finalMp4, StandardCopyOption.REPLACE_EXISTING);
+                return;
+            } finally {
+                cleanupYtPartFiles(workDir, partBaseName);
             }
         }
 
         if (job.cancelled) throw new InterruptedException("Đã dừng");
         Files.move(partMp4, finalMp4, StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    private List<String> buildYtDlpDownloadCmd(Path ytDlp, String fmt, Path ytOutTemplate, String url) {
+        Path ffmpegParent = Paths.get(resolveFfmpeg()).toAbsolutePath().normalize().getParent();
+        List<String> cmd = new ArrayList<>(List.of(
+                ytDlp.toString(),
+                "--no-warnings", "--no-playlist",
+                "-f", fmt,
+                "--merge-output-format", "mp4",
+                "-o", ytOutTemplate.toString()
+        ));
+        if (url.contains("bilibili.com")) {
+            cmd.add("--referer");
+            cmd.add("https://www.bilibili.com/");
+            cmd.add("--user-agent");
+            cmd.add(USER_AGENT);
+        }
+        if (ffmpegParent != null && Files.isDirectory(ffmpegParent)) {
+            cmd.add("--ffmpeg-location");
+            cmd.add(ffmpegParent.toString());
+        }
+        cmd.add(url);
+        return cmd;
+    }
+
+    private static Path locateYtDlpOutput(Path dir, String partBaseName, Path expectedYtMp4, Path partMp4) throws IOException {
+        if (Files.isRegularFile(expectedYtMp4) && Files.size(expectedYtMp4) >= 10_000L) {
+            return expectedYtMp4;
+        }
+        String prefix = partBaseName + ".";
+        try (Stream<Path> s = Files.list(dir)) {
+            Optional<Path> match = s.filter(Files::isRegularFile)
+                    .filter(p -> {
+                        String name = p.getFileName().toString();
+                        return name.startsWith(prefix) && !name.endsWith(".part") && !name.endsWith(".ytdl");
+                    })
+                    .filter(p -> {
+                        try { return Files.size(p) >= 10_000L; } catch (IOException e) { return false; }
+                    })
+                    .findFirst();
+            if (match.isPresent()) return match.get();
+        }
+        if (Files.isRegularFile(partMp4) && Files.size(partMp4) >= 10_000L) {
+            return partMp4;
+        }
+        return null;
+    }
+
+    private static void cleanupYtPartFiles(Path dir, String partBaseName) {
+        if (dir == null || !Files.isDirectory(dir)) return;
+        String prefix = partBaseName + ".";
+        try (Stream<Path> s = Files.list(dir)) {
+            s.filter(Files::isRegularFile)
+             .filter(p -> p.getFileName().toString().startsWith(prefix))
+             .forEach(p -> {
+                 try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+             });
+        } catch (IOException ignored) {}
+    }
+
+    private static String lastNonBlankLine(String text) {
+        if (text == null || text.isBlank()) return "";
+        String[] lines = text.split("\\R");
+        for (int i = lines.length - 1; i >= 0; i--) {
+            String t = lines[i].trim();
+            if (!t.isEmpty()) return t.length() > 220 ? t.substring(0, 220) : t;
+        }
+        return "";
     }
 
     public List<DownloadJob> listDownloadJobs() {

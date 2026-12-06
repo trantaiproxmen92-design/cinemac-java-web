@@ -1282,12 +1282,14 @@
               <option value="6">6 luồng</option>
             </select>
           </div>
-          <div id="repoVideoWrap" style="display:none;flex-direction:column;gap:4px;background:#000;border:1px solid var(--border);border-radius:6px;padding:6px;">
-            <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:#93c5fd;">
-              <span id="repoVideoTitle">Đang phát...</span>
+          <div id="repoVideoWrap" style="display:none;flex-direction:column;gap:6px;background:#000;border:1px solid var(--border);border-radius:8px;padding:8px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:11px;color:#93c5fd;">
+              <span id="repoVideoTitle" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Đang phát...</span>
+              <a id="repoOpenExternalLink" target="_blank" rel="noopener noreferrer" class="btn btn-sm" style="display:none;text-decoration:none;">Mở trang gốc ↗</a>
               <button type="button" class="btn btn-sm" onclick="closeRepoVideo()">✕ Đóng</button>
             </div>
-            <video id="repoVideoPlayer" controls playsinline style="width:100%;max-height:230px;border-radius:4px;background:#000;"></video>
+            <video id="repoVideoPlayer" controls playsinline style="width:100%;max-height:230px;border-radius:6px;background:#000;"></video>
+            <iframe id="repoIframePlayer" referrerpolicy="no-referrer" allow="autoplay; fullscreen; encrypted-media" allowfullscreen style="display:none;width:100%;height:260px;border:none;border-radius:6px;background:#000;"></iframe>
             <div id="repoVideoErr" style="display:none;font-size:11px;color:#fca5a5;"></div>
           </div>
           <div class="row" style="gap:5px;flex-wrap:wrap;">
@@ -3517,25 +3519,72 @@
     function closeRepoVideo() {
       const wrap = document.getElementById('repoVideoWrap');
       const vid = document.getElementById('repoVideoPlayer');
+      const iframe = document.getElementById('repoIframePlayer');
+      const extLink = document.getElementById('repoOpenExternalLink');
       const errEl = document.getElementById('repoVideoErr');
-      if (vid) { vid.pause(); vid.removeAttribute('src'); vid.load(); }
+      if (vid) { vid.pause(); vid.removeAttribute('src'); vid.load(); vid.style.display = 'none'; }
+      if (iframe) { iframe.src = 'about:blank'; iframe.style.display = 'none'; }
+      if (extLink) { extLink.style.display = 'none'; extLink.removeAttribute('href'); }
       if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
       if (wrap) wrap.style.display = 'none';
     }
 
+    function buildEmbedPlayerUrl(rawUrl) {
+      if (!rawUrl || typeof rawUrl !== 'string') return null;
+      const bvidMatch = rawUrl.match(/bilibili\.com\/video\/(BV[0-9A-Za-z]+)/i);
+      if (bvidMatch) {
+        const pMatch = rawUrl.match(/[?&]p=(\d+)/);
+        const page = pMatch ? pMatch[1] : '1';
+        return `https://player.bilibili.com/player.html?bvid=${encodeURIComponent(bvidMatch[1])}&p=${page}&high_quality=1&danmaku=0&autoplay=1`;
+      }
+      const avidMatch = rawUrl.match(/bilibili\.com\/video\/av(\d+)/i);
+      if (avidMatch) {
+        const pMatch = rawUrl.match(/[?&]p=(\d+)/);
+        const page = pMatch ? pMatch[1] : '1';
+        return `https://player.bilibili.com/player.html?aid=${encodeURIComponent(avidMatch[1])}&p=${page}&high_quality=1&danmaku=0&autoplay=1`;
+      }
+      const ytMatch = rawUrl.match(/(?:youtube\.com\/watch\?v=|youtu\.be\/)([0-9A-Za-z_-]{11})/);
+      if (ytMatch) {
+        return `https://www.youtube.com/embed/${encodeURIComponent(ytMatch[1])}?autoplay=1`;
+      }
+      return null;
+    }
+
     function playRepoEpisode(ep) {
       if (!ep || !ep.url) return alert('Tập này chưa có đường dẫn phát trực tiếp.');
-      if (ep.url.includes('.m3u8') && !ep.url.startsWith('/api/hongguo/stream/')) {
+      const embedUrl = buildEmbedPlayerUrl(ep.url);
+      if (!embedUrl && ep.url.includes('.m3u8') && !ep.url.startsWith('/api/hongguo/stream/')) {
         return alert('Stream M3U8 cần tải về bằng nút ⬇ TẢI NGAY để xem hoặc đưa sang Studio.');
       }
       const wrap = document.getElementById('repoVideoWrap');
       const vid = document.getElementById('repoVideoPlayer');
+      const iframe = document.getElementById('repoIframePlayer');
+      const extLink = document.getElementById('repoOpenExternalLink');
       const titleEl = document.getElementById('repoVideoTitle');
       const errEl = document.getElementById('repoVideoErr');
       wrap.style.display = 'flex';
       errEl.style.display = 'none';
       errEl.textContent = '';
       titleEl.textContent = (repoDetail && repoDetail.name ? repoDetail.name + ' · ' : '') + (ep.name || ('Tập ' + ep.index));
+
+      if (embedUrl) {
+        vid.pause();
+        vid.removeAttribute('src');
+        vid.load();
+        vid.style.display = 'none';
+        iframe.style.display = 'block';
+        iframe.src = embedUrl;
+        if (extLink) {
+          extLink.href = ep.url;
+          extLink.style.display = 'inline-flex';
+        }
+        return;
+      }
+
+      iframe.src = 'about:blank';
+      iframe.style.display = 'none';
+      if (extLink) { extLink.style.display = 'none'; extLink.removeAttribute('href'); }
+      vid.style.display = 'block';
       vid.onerror = () => {
         const err = vid.error;
         errEl.textContent = (err && err.code === 4)
@@ -3579,7 +3628,7 @@
         lbl.style.textOverflow = 'ellipsis';
         lbl.textContent = ep.name || ('Tập ' + ep.index);
         b.appendChild(lbl);
-        if (ep.url && (ep.url.startsWith('/api/hongguo/stream/') || ep.type === 'mp4')) {
+        if (ep.url && (ep.url.startsWith('/api/hongguo/stream/') || ep.type === 'mp4' || !!buildEmbedPlayerUrl(ep.url))) {
           const playSpan = document.createElement('span');
           playSpan.textContent = '▶';
           playSpan.title = 'Xem ngay tập này';
