@@ -53,7 +53,8 @@ public class WhisperInProcessService {
             "thank you for watching", "thanks for watching", "subtitles by", "mbc 뉴스",
             "请订阅", "由amara", "字幕制作", "索兰娅", "字幕by", "黑派出现剧场",
             "yoyo television", "television series exclusive",
-            "字幕志愿者", "李宗盛", "杨栋梁", "优优独播", "感谢收看", "感谢观看", "中文字幕", "《沙发》"
+            "字幕志愿者", "李宗盛", "杨栋梁", "优优独播", "感谢收看", "感谢观看", "中文字幕", "《沙发》",
+            "请使用简体中文", "加上标点符号", "普通话电影对白", "作词统话"
     );
 
     private final CineMacProperties props;
@@ -303,11 +304,11 @@ public class WhisperInProcessService {
         String lang = settings != null && settings.getSourceLang() != null
                 ? settings.getSourceLang().toLowerCase(Locale.ROOT).trim() : "zh";
         String base = switch (lang) {
-            case "zh" -> "以下是普通话电影对白，请使用简体中文并加上标点符号。";
-            case "ja" -> "以下は日本語の映画のセリフです。句読点を正確に付けてください。";
-            case "ko" -> "다음은 한국어 영화 대사입니다. 문장 부호를 정확하게 표기해 주세요.";
-            case "vi" -> "Đây là lời thoại phim tiếng Việt có đầy đủ dấu câu.";
-            default -> "This is natural movie dialogue with proper punctuation.";
+            case "zh" -> "简体中文。";
+            case "ja" -> "日本語。";
+            case "ko" -> "한국어。";
+            case "vi" -> "Tiếng Việt.";
+            default -> "";
         };
         if (settings != null && settings.getGlossary() != null && !settings.getGlossary().isBlank()) {
             List<String> terms = new ArrayList<>();
@@ -392,9 +393,14 @@ public class WhisperInProcessService {
         Arrays.sort(sorted);
         double p10 = sorted[Math.min(sorted.length - 1, (int) (sorted.length * 0.10))];
         double p90 = sorted[Math.min(sorted.length - 1, (int) (sorted.length * 0.90))];
-        double th = Math.max(0.008, Math.min(0.032, p10 * 1.35));
-        if (p90 > 0.02 && th > p90 * 0.35) {
-            th = Math.max(0.008, p90 * 0.20);
+        double th = Math.max(0.008, p10 * 1.35);
+        if (p10 <= 0.030) {
+            th = Math.min(0.032, th);
+            if (p90 > 0.02 && th > p90 * 0.35) {
+                th = Math.max(0.008, p90 * 0.20);
+            }
+        } else if (p90 > 0.02) {
+            th = Math.min(th, Math.max(0.008, p90 * 0.42));
         }
         return th;
     }
