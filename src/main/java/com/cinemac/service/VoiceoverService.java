@@ -291,10 +291,16 @@ public class VoiceoverService {
         }
 
         Path filterScript = segDir.resolve("filter_complex.txt");
-        Files.writeString(filterScript, filter.toString(), StandardCharsets.UTF_8);
+        String filterGraph = filter.toString();
+        Files.writeString(filterScript, filterGraph, StandardCharsets.UTF_8);
 
-        cmd.add("-filter_complex_script");
-        cmd.add(filterScript.toAbsolutePath().toString());
+        if (filterGraph.length() < 12_000) {
+            cmd.add("-filter_complex");
+            cmd.add(filterGraph);
+        } else {
+            cmd.add("-/filter_complex");
+            cmd.add(filterScript.toAbsolutePath().toString());
+        }
         cmd.add("-map");
         cmd.add("[outa]");
         cmd.add(mergedVoice.toString());
