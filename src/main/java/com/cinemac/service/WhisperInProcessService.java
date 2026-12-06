@@ -119,7 +119,7 @@ public class WhisperInProcessService {
         double[] frameRms = computeFrameRms(samples);
         double adaptiveThold = computeAdaptiveThreshold(frameRms);
         List<SpeechChunk> chunks = detectSpeechChunks(samples, frameRms, adaptiveThold, settings.isVadEnabled());
-        String vadMsg = String.format(Locale.ROOT, "Whisper JNI (%s | Greedy2): %d phân đoạn thoại (VAD=%s, ngưỡng=%.4f)",
+        String vadMsg = String.format(Locale.ROOT, "Whisper JNI (%s | Beam5): %d phân đoạn thoại (VAD=%s, ngưỡng=%.4f)",
                 modelName, chunks.size(), settings.isVadEnabled() ? "Thích nghi" : "Tắt", adaptiveThold);
         log.accept(vadMsg);
         appLog.info("Whisper", vadMsg);
@@ -548,7 +548,7 @@ public class WhisperInProcessService {
             if (!norm.isEmpty() && norm.equals(prevNorm)) continue;
             prevNorm = norm;
 
-            double[] bounds = trimSegmentToSpeechBounds(seg.getBd(), seg.getKt(), frameRms, adaptiveThold);
+            double[] bounds = trimSegmentToSpeechBounds(seg.getBd(), seg.getKt(), text, frameRms, adaptiveThold);
             double bd = bounds[0];
             double kt = bounds[1];
 
@@ -591,7 +591,8 @@ public class WhisperInProcessService {
         return false;
     }
 
-    private static double[] trimSegmentToSpeechBounds(double bd, double kt, double[] frameRms, double adaptiveThold) {
+    private static double[] trimSegmentToSpeechBounds(double bd, double kt, String text,
+                                                      double[] frameRms, double adaptiveThold) {
         if (frameRms == null || frameRms.length == 0 || kt - bd <= 0.6) {
             return new double[]{bd, Math.max(bd + 0.45, kt)};
         }
@@ -605,18 +606,59 @@ public class WhisperInProcessService {
         for (int f = startF; f <= endF; f++) {
             if (frameRms[f] > segPeak) segPeak = frameRms[f];
         }
-        double localThold = Math.max(adaptiveThold, segPeak * 0.20);
-        int firstActive = -1;
-        int lastActive = -1;
+
+        double expectedMaxDur = estimateMaxSpeechSeconds(text);
+        boolean overLong = (kt - bd) > Math.max(2.5, expectedMaxDur * 1.6);
+        double localThold = overLong
+                ? Math.max(adaptiveThold * 1.15, segPeak * 0.25)
+                : Math.max(adaptiveThold, segPeak * 0.20);
+
+        List<int[]> islands = new ArrayList<>();
+        int curStart = -1;
+        int curEnd = -1;
         for (int f = startF; f <= endF; f++) {
             if (frameRms[f] >= localThold) {
-                if (firstActive < 0) firstActive = f;
-                lastActive = f;
+                if (curStart < 0) {
+                    curStart = f;
+                    curEnd = f;
+                } else if (f - curEnd - 1 <= VAD_BRIDGE_FRAMES) {
+                    curEnd = f;
+                } else {
+                    islands.add(new int[]{curStart, curEnd});
+                    curStart = f;
+                    curEnd = f;
+                }
             }
         }
-        if (firstActive < 0) {
+        if (curStart >= 0) {
+            islands.add(new int[]{curStart, curEnd});
+        }
+        if (islands.isEmpty()) {
             return new double[]{bd, Math.max(bd + 0.45, kt)};
         }
+
+        int firstActive;
+        int lastActive;
+        if (islands.size() > 1 && overLong) {
+            int[] best = islands.get(0);
+            double bestEnergy = -1.0;
+            for (int[] isl : islands) {
+                double energy = 0.0;
+                for (int f = isl[0]; f <= isl[1]; f++) {
+                    energy += frameRms[f] * frameRms[f];
+                }
+                if (energy > bestEnergy) {
+                    bestEnergy = energy;
+                    best = isl;
+                }
+            }
+            firstActive = best[0];
+            lastActive = best[1];
+        } else {
+            firstActive = islands.get(0)[0];
+            lastActive = islands.get(islands.size() - 1)[1];
+        }
+
         double newBd = Math.max(bd, (firstActive * frameSec) - 0.12);
         double newKt = Math.min(kt, ((lastActive + 1) * frameSec) + 0.15);
         if (newKt - newBd < 0.45) {
@@ -626,6 +668,16 @@ public class WhisperInProcessService {
             }
         }
         return new double[]{newBd, newKt};
+    }
+
+    private static double estimateMaxSpeechSeconds(String text) {
+        if (text == null || text.isBlank()) return 2.5;
+        String stripped = text.replaceAll("[\\s\\p{Punct}，。！？、；：]+", "");
+        int len = stripped.length();
+        if (containsCjk(text)) {
+            return Math.max(1.8, len * 0.45 + 0.6);
+        }
+        return Math.max(2.0, len * 0.12 + 0.8);
     }
 
     private static List<SubtitleSegment> splitSegmentByPunctuationAndValleys(
@@ -715,7 +767,7 @@ public class WhisperInProcessService {
 
         List<SubtitleSegment> result = new ArrayList<>(merged.size());
         for (int i = 0; i < merged.size(); i++) {
-            double[] tightened = trimSegmentToSpeechBounds(boundaries[i], boundaries[i + 1], frameRms, adaptiveThold);
+            double[] tightened = trimSegmentToSpeechBounds(boundaries[i], boundaries[i + 1], merged.get(i), frameRms, adaptiveThold);
             result.add(new SubtitleSegment(i + 1, tightened[0], tightened[1], merged.get(i)));
         }
         return result;
