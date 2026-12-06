@@ -286,4 +286,35 @@ class InProcessAiTest {
                 sortedNames
         );
     }
+
+    @Test
+    void probeMp4VideoSpecDetectsResolutionAndCodecMismatch(@TempDir Path tempDir) throws Exception {
+        byte[] box1924 = syntheticVisualSampleEntry("hvc1", 1924, 1080);
+        byte[] box1920 = syntheticVisualSampleEntry("hvc1", 1920, 1080);
+        byte[] boxAvc = syntheticVisualSampleEntry("avc1", 1280, 720);
+
+        Path f1 = tempDir.resolve("ep1.mp4");
+        Path f2 = tempDir.resolve("ep2.mp4");
+        Path f3 = tempDir.resolve("ep3.mp4");
+        Files.write(f1, box1924);
+        Files.write(f2, box1920);
+        Files.write(f3, boxAvc);
+
+        assertEquals(new com.cinemac.service.MovieRepoService.VideoSpec("hevc", 1924, 1080),
+                com.cinemac.service.MovieRepoService.probeMp4VideoSpec(f1, null));
+        assertEquals(new com.cinemac.service.MovieRepoService.VideoSpec("hevc", 1920, 1080),
+                com.cinemac.service.MovieRepoService.probeMp4VideoSpec(f2, null));
+        assertEquals(new com.cinemac.service.MovieRepoService.VideoSpec("h264", 1280, 720),
+                com.cinemac.service.MovieRepoService.probeMp4VideoSpec(f3, null));
+    }
+
+    private static byte[] syntheticVisualSampleEntry(String fourCc, int width, int height) {
+        ByteBuffer buf = ByteBuffer.allocate(90).order(ByteOrder.BIG_ENDIAN);
+        buf.putInt(90); // boxSize >= 78
+        buf.put(fourCc.getBytes(StandardCharsets.US_ASCII)); // offset 4..7
+        buf.position(32); // offset +28 from fourCc start
+        buf.putShort((short) width);
+        buf.putShort((short) height);
+        return buf.array();
+    }
 }

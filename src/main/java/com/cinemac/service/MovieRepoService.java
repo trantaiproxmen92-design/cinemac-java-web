@@ -15,6 +15,8 @@ import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.MessageDigest;
@@ -118,6 +120,8 @@ public class MovieRepoService {
     );
     private final Map<String, DownloadJob> downloadJobs = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Object> previewLocks = new ConcurrentHashMap<>();
+    private volatile Boolean hevcNvencAvailable;
+    private volatile Boolean h264NvencAvailable;
     private final ExecutorService jobManagerExecutor = Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r, "repo-dl-mgr");
         t.setDaemon(true);
@@ -1929,39 +1933,286 @@ public class MovieRepoService {
             stem = stem.substring(0, stem.length() - 4);
         }
         Path outFile = root.resolve(stem + ".mp4");
-        Path listFile = Files.createTempFile("concat_", ".txt");
-        try {
-            StringBuilder sb = new StringBuilder();
-            for (Path p : valid) {
-                sb.append("file '").append(p.toAbsolutePath().toString().replace("'", "'\\''")).append("'\n");
-            }
-            Files.writeString(listFile, sb.toString(), StandardCharsets.UTF_8);
+        String ffmpegExe = resolveFfmpeg();
 
-            List<String> copyCmd = List.of(
-                    resolveFfmpeg(), "-y",
-                    "-f", "concat", "-safe", "0", "-i", listFile.toString(),
-                    "-c", "copy", "-movflags", "+faststart", outFile.toString()
-            );
-            ProcessResult r = runProcessSimple(copyCmd);
-            if (r.exitCode != 0 || !Files.exists(outFile)) {
-                List<String> recodeCmd = List.of(
-                        resolveFfmpeg(), "-y",
-                        "-f", "concat", "-safe", "0", "-i", listFile.toString(),
-                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast",
-                        "-c:a", "aac", "-movflags", "+faststart", outFile.toString()
-                );
-                ProcessResult r2 = runProcessSimple(recodeCmd);
-                if (r2.exitCode != 0 || !Files.exists(outFile)) {
-                    throw new IllegalStateException("FFmpeg ghép tập lỗi:\n" + r2.output);
+        List<VideoSpec> specs = new ArrayList<>(valid.size());
+        Map<VideoSpec, Integer> specCounts = new LinkedHashMap<>();
+        for (Path p : valid) {
+            VideoSpec sp = probeMp4VideoSpec(p, ffmpegExe);
+            specs.add(sp);
+            if (sp.width() > 0 && sp.height() > 0 && !"unknown".equals(sp.codec())) {
+                specCounts.merge(sp, 1, Integer::sum);
+            }
+        }
+        VideoSpec target = specCounts.entrySet().stream()
+                .max(Map.Entry.comparingByValue())
+                .map(Map.Entry::getKey)
+                .orElse(new VideoSpec("unknown", 0, 0));
+
+        int mismatchedCount = 0;
+        if (target.width() > 0 && !"unknown".equals(target.codec())) {
+            for (VideoSpec sp : specs) {
+                if (!sp.equals(target)) mismatchedCount++;
+            }
+        }
+        boolean isHevc = "hevc".equals(target.codec());
+        boolean isH264 = "h264".equals(target.codec());
+
+        if ((mismatchedCount == 0 && !isHevc && target.width() > 0) || target.width() == 0) {
+            Path listFile = Files.createTempFile("concat_", ".txt");
+            try {
+                StringBuilder sb = new StringBuilder();
+                for (Path p : valid) {
+                    sb.append("file '").append(p.toAbsolutePath().toString().replace("'", "'\\''")).append("'\n");
                 }
+                Files.writeString(listFile, sb.toString(), StandardCharsets.UTF_8);
+
+                List<String> copyCmd = List.of(
+                        ffmpegExe, "-y",
+                        "-f", "concat", "-safe", "0", "-i", listFile.toString(),
+                        "-c", "copy", "-movflags", "+faststart", outFile.toString()
+                );
+                ProcessResult r = runProcessSimple(copyCmd);
+                if (r.exitCode != 0 || !Files.exists(outFile)) {
+                    List<String> recodeCmd = List.of(
+                            ffmpegExe, "-y",
+                            "-f", "concat", "-safe", "0", "-i", listFile.toString(),
+                            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast",
+                            "-c:a", "aac", "-movflags", "+faststart", outFile.toString()
+                    );
+                    ProcessResult r2 = runProcessSimple(recodeCmd);
+                    if (r2.exitCode != 0 || !Files.exists(outFile)) {
+                        throw new IllegalStateException("FFmpeg ghép tập lỗi:\n" + r2.output);
+                    }
+                }
+                appLog.info("KhoPhim", "Đã ghép " + valid.size() + " tập ("
+                        + valid.get(0).getFileName() + " → " + valid.get(valid.size() - 1).getFileName()
+                        + ") -> " + outFile.getFileName());
+                return outFile;
+            } finally {
+                Files.deleteIfExists(listFile);
+            }
+        }
+
+        String bsf = isHevc ? "hevc_mp4toannexb" : (isH264 ? "h264_mp4toannexb" : null);
+        boolean useHevcNvenc = isHevc && hasGpuEncoder("hevc_nvenc");
+        boolean useH264Nvenc = !isHevc && hasGpuEncoder("h264_nvenc");
+        String scaleFilter = String.format(Locale.ROOT,
+                "scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1",
+                target.width(), target.height(), target.width(), target.height());
+
+        Path mergeTmpDir = Paths.get(props.getDataDir(), "tam", "merge_" + UUID.randomUUID().toString().substring(0, 8));
+        Files.createDirectories(mergeTmpDir);
+        ExecutorService pool = Executors.newFixedThreadPool(Math.min(2, valid.size()));
+        try {
+            Path[] tsFiles = new Path[valid.size()];
+            List<Future<Void>> futs = new ArrayList<>(valid.size());
+            final List<Path> validFinal = valid;
+            for (int i = 0; i < validFinal.size(); i++) {
+                final int idx = i;
+                final Path ep = validFinal.get(idx);
+                final boolean matched = specs.get(idx).equals(target);
+                final Path tsOut = mergeTmpDir.resolve(String.format(Locale.ROOT, "seg_%05d.ts", idx + 1));
+                tsFiles[idx] = tsOut;
+                futs.add(pool.submit(() -> {
+                    if (matched) {
+                        List<String> cmd = new ArrayList<>(List.of(
+                                ffmpegExe, "-y", "-v", "error", "-i", ep.toAbsolutePath().toString(),
+                                "-c", "copy"
+                        ));
+                        if (bsf != null) {
+                            cmd.add("-bsf:v");
+                            cmd.add(bsf);
+                        }
+                        cmd.add(tsOut.toString());
+                        ProcessResult pr = runProcessSimple(cmd);
+                        if (pr.exitCode != 0 || !Files.isRegularFile(tsOut)) {
+                            throw new IllegalStateException("Lỗi chuyển TS tập " + ep.getFileName() + ": " + lastNonBlankLine(pr.output));
+                        }
+                    } else {
+                        ProcessResult pr = runNormalizeEpisodeToTs(ffmpegExe, ep, tsOut, scaleFilter, isHevc, useHevcNvenc, useH264Nvenc);
+                        if ((pr.exitCode != 0 || !Files.isRegularFile(tsOut)) && (useHevcNvenc || useH264Nvenc)) {
+                            Files.deleteIfExists(tsOut);
+                            pr = runNormalizeEpisodeToTs(ffmpegExe, ep, tsOut, scaleFilter, isHevc, false, false);
+                        }
+                        if (pr.exitCode != 0 || !Files.isRegularFile(tsOut)) {
+                            throw new IllegalStateException("Lỗi chuẩn hóa tập " + ep.getFileName() + ": " + lastNonBlankLine(pr.output));
+                        }
+                    }
+                    return null;
+                }));
+            }
+            for (Future<Void> f : futs) {
+                try {
+                    f.get();
+                } catch (ExecutionException ee) {
+                    if (ee.getCause() instanceof Exception ex) throw ex;
+                    throw new IllegalStateException(ee.getMessage(), ee);
+                }
+            }
+
+            Path concatList = mergeTmpDir.resolve("concat_ts.txt");
+            StringBuilder sb = new StringBuilder();
+            for (Path ts : tsFiles) {
+                sb.append("file '").append(ts.toAbsolutePath().toString().replace("'", "'\\''")).append("'\n");
+            }
+            Files.writeString(concatList, sb.toString(), StandardCharsets.UTF_8);
+
+            List<String> muxCmd = new ArrayList<>(List.of(
+                    ffmpegExe, "-y", "-v", "error",
+                    "-f", "concat", "-safe", "0", "-i", concatList.toString(),
+                    "-c", "copy"
+            ));
+            if (isHevc) {
+                muxCmd.add("-tag:v");
+                muxCmd.add("hev1");
+            }
+            muxCmd.add("-movflags");
+            muxCmd.add("+faststart");
+            muxCmd.add(outFile.toString());
+
+            ProcessResult muxRes = runProcessSimple(muxCmd);
+            if (muxRes.exitCode != 0 || !Files.isRegularFile(outFile)) {
+                throw new IllegalStateException("FFmpeg ghép luồng TS lỗi: " + lastNonBlankLine(muxRes.output));
             }
             appLog.info("KhoPhim", "Đã ghép " + valid.size() + " tập ("
                     + valid.get(0).getFileName() + " → " + valid.get(valid.size() - 1).getFileName()
+                    + " | " + (valid.size() - mismatchedCount) + " copy + " + mismatchedCount
+                    + " chuẩn hóa " + target.width() + "x" + target.height() + " " + target.codec()
                     + ") -> " + outFile.getFileName());
             return outFile;
         } finally {
-            Files.deleteIfExists(listFile);
+            pool.shutdownNow();
+            deleteDirQuietly(mergeTmpDir);
         }
+    }
+
+    public record VideoSpec(String codec, int width, int height) {}
+
+    public static VideoSpec probeMp4VideoSpec(Path mp4, String ffmpegPath) {
+        try {
+            long size = Files.size(mp4);
+            try (SeekableByteChannel ch = Files.newByteChannel(mp4, StandardOpenOption.READ)) {
+                int headLen = (int) Math.min(65536L, size);
+                byte[] head = readChannelSlice(ch, 0L, headLen);
+                VideoSpec sp = parseVisualSampleEntry(head);
+                if (sp != null) return sp;
+                if (size > 65536L) {
+                    int tailLen = (int) Math.min(262144L, size);
+                    byte[] tail = readChannelSlice(ch, Math.max(0L, size - tailLen), tailLen);
+                    sp = parseVisualSampleEntry(tail);
+                    if (sp != null) return sp;
+                }
+            }
+        } catch (IOException ignored) {}
+
+        if (ffmpegPath != null && !ffmpegPath.isBlank()) {
+            try {
+                ProcessBuilder pb = new ProcessBuilder(ffmpegPath, "-i", mp4.toString());
+                pb.redirectErrorStream(true);
+                Process p = pb.start();
+                String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                p.waitFor(10, TimeUnit.SECONDS);
+                Matcher m = Pattern.compile("Video:\\s*(hevc|h264)\\b[^\\r\\n]*?\\b(\\d{3,4})x(\\d{3,4})\\b", Pattern.CASE_INSENSITIVE).matcher(out);
+                if (m.find()) {
+                    return new VideoSpec(
+                            m.group(1).toLowerCase(Locale.ROOT),
+                            Integer.parseInt(m.group(2)),
+                            Integer.parseInt(m.group(3))
+                    );
+                }
+            } catch (Exception ignored) {}
+        }
+        return new VideoSpec("unknown", 0, 0);
+    }
+
+    private static byte[] readChannelSlice(SeekableByteChannel ch, long offset, int len) throws IOException {
+        ch.position(offset);
+        ByteBuffer buf = ByteBuffer.allocate(len);
+        while (buf.hasRemaining()) {
+            if (ch.read(buf) < 0) break;
+        }
+        if (buf.position() == buf.capacity()) return buf.array();
+        return Arrays.copyOf(buf.array(), buf.position());
+    }
+
+    private static VideoSpec parseVisualSampleEntry(byte[] data) {
+        if (data == null || data.length < 40) return null;
+        for (int i = 4; i + 32 <= data.length; i++) {
+            byte b0 = data[i], b1 = data[i + 1], b2 = data[i + 2], b3 = data[i + 3];
+            String codec = null;
+            if ((b0 == 'h' && b1 == 'v' && b2 == 'c' && b3 == '1')
+                    || (b0 == 'h' && b1 == 'e' && b2 == 'v' && b3 == '1')) {
+                codec = "hevc";
+            } else if ((b0 == 'a' && b1 == 'v' && b2 == 'c' && b3 == '1')
+                    || (b0 == 'a' && b1 == 'v' && b2 == 'c' && b3 == '3')) {
+                codec = "h264";
+            }
+            if (codec == null) continue;
+            int boxSize = ((data[i - 4] & 0xFF) << 24)
+                    | ((data[i - 3] & 0xFF) << 16)
+                    | ((data[i - 2] & 0xFF) << 8)
+                    | (data[i - 1] & 0xFF);
+            if (boxSize < 78 || boxSize > 65536) continue;
+            int w = ((data[i + 28] & 0xFF) << 8) | (data[i + 29] & 0xFF);
+            int h = ((data[i + 30] & 0xFF) << 8) | (data[i + 31] & 0xFF);
+            if (w >= 64 && w <= 8192 && h >= 64 && h <= 8192) {
+                return new VideoSpec(codec, w, h);
+            }
+        }
+        return null;
+    }
+
+    private boolean hasGpuEncoder(String encoderName) {
+        if ("hevc_nvenc".equals(encoderName) && hevcNvencAvailable != null) return hevcNvencAvailable;
+        if ("h264_nvenc".equals(encoderName) && h264NvencAvailable != null) return h264NvencAvailable;
+        boolean ok = false;
+        try {
+            ProcessResult pr = runProcessSimple(List.of(
+                    resolveFfmpeg(), "-hide_banner", "-v", "error",
+                    "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1",
+                    "-frames:v", "1", "-c:v", encoderName, "-f", "null", "-"
+            ));
+            ok = pr.exitCode == 0;
+        } catch (Exception ignored) {}
+        if ("hevc_nvenc".equals(encoderName)) hevcNvencAvailable = ok;
+        if ("h264_nvenc".equals(encoderName)) h264NvencAvailable = ok;
+        return ok;
+    }
+
+    private ProcessResult runNormalizeEpisodeToTs(String ffmpegExe, Path ep, Path tsOut, String scaleFilter,
+                                                boolean isHevc, boolean useHevcNvenc, boolean useH264Nvenc)
+            throws IOException, InterruptedException {
+        List<String> cmd = new ArrayList<>(List.of(
+                ffmpegExe, "-y", "-v", "error",
+                "-i", ep.toAbsolutePath().toString(),
+                "-vf", scaleFilter,
+                "-r", "30", "-pix_fmt", "yuv420p"
+        ));
+        if (isHevc) {
+            if (useHevcNvenc) {
+                cmd.addAll(List.of("-c:v", "hevc_nvenc", "-preset", "p4", "-cq", "22"));
+            } else {
+                cmd.addAll(List.of("-c:v", "libx265", "-preset", "veryfast", "-crf", "22"));
+            }
+        } else {
+            if (useH264Nvenc) {
+                cmd.addAll(List.of("-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20"));
+            } else {
+                cmd.addAll(List.of("-c:v", "libx264", "-preset", "fast", "-crf", "20"));
+            }
+        }
+        cmd.addAll(List.of("-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", tsOut.toString()));
+        return runProcessSimple(cmd);
+    }
+
+    private static void deleteDirQuietly(Path dir) {
+        if (dir == null || !Files.exists(dir)) return;
+        try (Stream<Path> walk = Files.walk(dir)) {
+            walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+                try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+            });
+        } catch (IOException ignored) {}
     }
 
     public static List<Path> sortEpisodePathsAscending(List<Path> paths) {
