@@ -551,7 +551,7 @@ public class WhisperInProcessService {
             double bd = bounds[0];
             double kt = bounds[1];
 
-            List<SubtitleSegment> pieces = splitSegmentByPunctuationAndValleys(text, bd, kt, frameRms);
+            List<SubtitleSegment> pieces = splitSegmentByPunctuationAndValleys(text, bd, kt, frameRms, adaptiveThold);
             for (SubtitleSegment p : pieces) {
                 if (!out.isEmpty()) {
                     SubtitleSegment prev = out.get(out.size() - 1);
@@ -628,7 +628,7 @@ public class WhisperInProcessService {
     }
 
     private static List<SubtitleSegment> splitSegmentByPunctuationAndValleys(
-            String text, double bd, double kt, double[] frameRms) {
+            String text, double bd, double kt, double[] frameRms, double adaptiveThold) {
         List<String> initialParts = new ArrayList<>();
         for (String line : text.split("\\R+")) {
             for (String clause : line.trim().split("(?<=[。！？.!?;；])")) {
@@ -641,9 +641,11 @@ public class WhisperInProcessService {
         }
 
         double totalDur = Math.max(0.45, kt - bd);
+        boolean singleLongPause = initialParts.size() == 1 && totalDur > 3.5;
         List<String> expanded = new ArrayList<>();
         for (String part : initialParts) {
-            if (totalDur > 3.5 && isLongClause(part)) {
+            if ((totalDur > 3.5 && isLongClause(part))
+                    || (singleLongPause && (part.contains("，") || part.contains(",")))) {
                 for (String sub : part.split("(?<=[，,、])|\\s{2,}")) {
                     String s = sub.trim();
                     if (!s.isEmpty()) expanded.add(s);
@@ -653,13 +655,10 @@ public class WhisperInProcessService {
             }
         }
 
-        // Merge tiny fragments with neighbor
+        // Merge tiny fragments with neighbor unless it's a single long multi-pause segment (e.g. "爸爸,是爸爸?")
         List<String> merged = new ArrayList<>();
         for (String p : expanded) {
-            if (!merged.isEmpty() && isTinyFragment(merged.get(merged.size() - 1))) {
-                int lastIdx = merged.size() - 1;
-                merged.set(lastIdx, joinClauses(merged.get(lastIdx), p));
-            } else if (!merged.isEmpty() && isTinyFragment(p)) {
+            if (!singleLongPause && !merged.isEmpty() && (isTinyFragment(merged.get(merged.size() - 1)) || isTinyFragment(p))) {
                 int lastIdx = merged.size() - 1;
                 merged.set(lastIdx, joinClauses(merged.get(lastIdx), p));
             } else {
@@ -715,7 +714,8 @@ public class WhisperInProcessService {
 
         List<SubtitleSegment> result = new ArrayList<>(merged.size());
         for (int i = 0; i < merged.size(); i++) {
-            result.add(new SubtitleSegment(i + 1, boundaries[i], boundaries[i + 1], merged.get(i)));
+            double[] tightened = trimSegmentToSpeechBounds(boundaries[i], boundaries[i + 1], frameRms, adaptiveThold);
+            result.add(new SubtitleSegment(i + 1, tightened[0], tightened[1], merged.get(i)));
         }
         return result;
     }
