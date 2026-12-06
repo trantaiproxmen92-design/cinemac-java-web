@@ -14,6 +14,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.WebSocket;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -185,7 +186,8 @@ public class VoiceoverService {
                         ? extractLangFromVoice(preset.baseVoice(), preset.lang())
                         : preset.baseVoice();
                 String cacheKey = shortSha256Hex(spokenText + "|" + engine + "|" + voiceCacheTag
-                        + "|" + (isGoogle ? "g1" : rateStr) + "|" + (isPiper || isGoogle ? 0 : pitchHz));
+                        + "|" + (isGoogle ? "g1" : rateStr) + "|" + (isPiper || isGoogle ? 0 : pitchHz)
+                        + (isPiper ? "|v2" : ""));
 
                 Path rawClip = segDir.resolve(String.format(Locale.ROOT, "seg_%04d_%s.%s", idx + 1, cacheKey, isPiper ? "wav" : "mp3"));
                 if (Files.isRegularFile(rawClip) && Files.size(rawClip) > 500) {
@@ -252,13 +254,18 @@ public class VoiceoverService {
 
         StringBuilder filter = new StringBuilder();
         String finalPad = settings.isLoudnormEnabled() ? "[preout]" : "[outa]";
+        double prevEndSec = 0.0;
 
         for (int i = 0; i < validClips.size(); i++) {
             SynthesizedClip clip = validClips.get(i);
-            long delayMs = Math.max(0L, Math.round(clip.bd() * 1000.0));
+            double startSec = clip.bd();
+            if (startSec < prevEndSec + 0.03) {
+                startSec = Math.min(clip.bd() + 0.20, prevEndSec + 0.03);
+            }
+            long delayMs = Math.max(0L, Math.round(startSec * 1000.0));
 
             double nextStart = (i + 1 < validClips.size()) ? validClips.get(i + 1).bd() : -1;
-            double slotDur = computeSlotDuration(clip.bd(), clip.kt(), nextStart, gapSec, syncMode);
+            double slotDur = computeSlotDuration(startSec, Math.max(startSec + 0.2, clip.kt()), nextStart, gapSec, syncMode);
             double tempo = clip.postSpeed();
             double effectiveDur = (tempo > 0.05) ? (clip.clipDuration() / tempo) : clip.clipDuration();
             if (clip.clipDuration() > 0.05 && slotDur > 0.15) {
@@ -268,6 +275,8 @@ public class VoiceoverService {
                     tempo = Math.max(0.5, Math.min(maxTempo, clip.clipDuration() / slotDur));
                 }
             }
+            double finalClipDur = (tempo > 0.05) ? (clip.clipDuration() / tempo) : clip.clipDuration();
+            prevEndSec = startSec + finalClipDur;
 
             String outLabel = (validClips.size() == 1) ? finalPad : "[a" + i + "]";
             filter.append("[").append(i).append(":a]");
@@ -285,7 +294,7 @@ public class VoiceoverService {
         }
 
         if (settings.isLoudnormEnabled()) {
-            filter.append(finalPad).append("loudnorm=I=-16:TP=-1.5:LRA=11[outa]");
+            filter.append(finalPad).append("loudnorm=I=-16:TP=-1.5:LRA=11,aresample=44100[outa]");
         } else if (filter.charAt(filter.length() - 1) == ';') {
             filter.setLength(filter.length() - 1);
         }
@@ -532,6 +541,7 @@ public class VoiceoverService {
             if (code != 0 || !Files.exists(outWav) || Files.size(outWav) <= 44) {
                 throw new IllegalStateException("Không chạy được Piper TTS (mã " + code + "): " + out);
             }
+            trimWavSilence(outWav);
             appLog.info("TTS", "Piper TTS tạo xong " + Files.size(outWav) + " bytes WAV (" + Paths.get(modelPath).getFileName() + ")");
         } finally {
             Files.deleteIfExists(tmpInput);
@@ -842,6 +852,116 @@ public class VoiceoverService {
                     } catch (Exception ignored) {}
                 }
             }
+        }
+    }
+
+    /**
+     * Trims leading and trailing dead silence from a 16-bit mono PCM WAV file so TTS speech starts on time.
+     */
+    public static void trimWavSilence(Path wavPath) {
+        try {
+            byte[] all = Files.readAllBytes(wavPath);
+            if (all.length < 44
+                    || !"RIFF".equals(new String(all, 0, 4, StandardCharsets.US_ASCII))
+                    || !"WAVE".equals(new String(all, 8, 4, StandardCharsets.US_ASCII))) {
+                return;
+            }
+
+            int pos = 12;
+            int audioFormat = -1;
+            int channels = -1;
+            int sampleRate = -1;
+            int bitsPerSample = -1;
+            int dataStart = -1;
+            int dataSize = 0;
+
+            while (pos + 8 <= all.length) {
+                String chunkId = new String(all, pos, 4, StandardCharsets.US_ASCII);
+                int chunkLen = ByteBuffer.wrap(all, pos + 4, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
+                if (chunkLen < 0 || pos + 8 + chunkLen > all.length) break;
+                if ("fmt ".equals(chunkId) && chunkLen >= 16) {
+                    ByteBuffer fmt = ByteBuffer.wrap(all, pos + 8, 16).order(ByteOrder.LITTLE_ENDIAN);
+                    audioFormat = fmt.getShort() & 0xFFFF;
+                    channels = fmt.getShort() & 0xFFFF;
+                    sampleRate = fmt.getInt();
+                    fmt.getInt(); // byteRate
+                    fmt.getShort(); // blockAlign
+                    bitsPerSample = fmt.getShort() & 0xFFFF;
+                } else if ("data".equals(chunkId)) {
+                    dataStart = pos + 8;
+                    dataSize = chunkLen;
+                    break;
+                }
+                int paddedLen = (chunkLen & 1) == 1 ? chunkLen + 1 : chunkLen;
+                pos += 8 + paddedLen;
+            }
+
+            if (audioFormat != 1 || channels != 1 || bitsPerSample != 16 || sampleRate <= 0 || dataStart < 0) {
+                return;
+            }
+            int totalSamples = dataSize / 2;
+            if (totalSamples <= (int) (sampleRate * 0.15)) {
+                return;
+            }
+
+            int frameSamples = Math.max(1, sampleRate / 100);
+            int totalFrames = (totalSamples + frameSamples - 1) / frameSamples;
+            ByteBuffer pcm = ByteBuffer.wrap(all, dataStart, totalSamples * 2).order(ByteOrder.LITTLE_ENDIAN);
+            short[] samples = new short[totalSamples];
+            for (int i = 0; i < totalSamples; i++) {
+                samples[i] = pcm.getShort();
+            }
+
+            int firstActive = -1;
+            int lastActive = -1;
+            for (int f = 0; f < totalFrames; f++) {
+                int s = f * frameSamples;
+                int e = Math.min(totalSamples, s + frameSamples);
+                double sumSq = 0.0;
+                for (int i = s; i < e; i++) {
+                    double v = samples[i] / 32768.0;
+                    sumSq += v * v;
+                }
+                double rms = Math.sqrt(sumSq / Math.max(1, e - s));
+                if (rms > 0.008) {
+                    if (firstActive < 0) firstActive = f;
+                    lastActive = f;
+                }
+            }
+            if (firstActive < 0) {
+                return;
+            }
+
+            int leadPad = (int) (sampleRate * 0.025);
+            int trailPad = (int) (sampleRate * 0.040);
+            int startSample = Math.max(0, firstActive * frameSamples - leadPad);
+            int endSample = Math.min(totalSamples, (lastActive + 1) * frameSamples + trailPad);
+            int trimmedSamples = endSample - startSample;
+            if (trimmedSamples <= 0 || trimmedSamples >= totalSamples - (sampleRate / 20)) {
+                return;
+            }
+
+            int trimmedDataBytes = trimmedSamples * 2;
+            ByteBuffer out = ByteBuffer.allocate(44 + trimmedDataBytes).order(ByteOrder.LITTLE_ENDIAN);
+            out.put("RIFF".getBytes(StandardCharsets.US_ASCII));
+            out.putInt(36 + trimmedDataBytes);
+            out.put("WAVE".getBytes(StandardCharsets.US_ASCII));
+            out.put("fmt ".getBytes(StandardCharsets.US_ASCII));
+            out.putInt(16);
+            out.putShort((short) 1);
+            out.putShort((short) 1);
+            out.putInt(sampleRate);
+            out.putInt(sampleRate * 2);
+            out.putShort((short) 2);
+            out.putShort((short) 16);
+            out.put("data".getBytes(StandardCharsets.US_ASCII));
+            out.putInt(trimmedDataBytes);
+            for (int i = startSample; i < endSample; i++) {
+                out.putShort(samples[i]);
+            }
+            Files.write(wavPath, out.array());
+        } catch (Exception ignored) {
+            // Keep original WAV unchanged if trimming fails
         }
     }
 }

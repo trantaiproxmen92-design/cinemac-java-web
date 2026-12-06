@@ -131,8 +131,12 @@ public class SubtitleService {
                 List<SubtitleSegment> ocrSegs = rapidOcrService.extractHardsub(jobId, videoPath, settings, log);
                 int before = segs.size();
                 segs = mergeOcrIntoWhisper(segs, ocrSegs, settings.getSourceLang());
-                String m = "Kép v5: Whisper " + before + " câu + OCR bù thêm " + (segs.size() - before)
-                        + " câu → tổng " + segs.size() + " câu.";
+                int ocrCleanCount = (int) ocrSegs.stream()
+                        .filter(o -> o != null && o.getChu() != null && !normalizeForCompare(o.getChu()).isEmpty())
+                        .count();
+                String m = (ocrCleanCount >= 6 && ocrCleanCount >= (int) Math.ceil(before * 0.45))
+                        ? "Kép v5: Khóa mốc & chữ theo chữ cứng OCR (" + ocrSegs.size() + " dòng) + Whisper (" + before + " câu) → tổng " + segs.size() + " câu."
+                        : "Kép v5: Whisper " + before + " câu + OCR bù thêm " + Math.max(0, segs.size() - before) + " câu → tổng " + segs.size() + " câu.";
                 log.accept(m);
                 appLog.info("Subtitle", m);
             } catch (Exception e) {
@@ -160,6 +164,49 @@ public class SubtitleService {
         List<SubtitleSegment> base = new ArrayList<>(whisper != null ? whisper : List.of());
         if (ocr == null || ocr.isEmpty()) return base;
         boolean cjkMode = "zh".equalsIgnoreCase(sourceLang) || "ja".equalsIgnoreCase(sourceLang);
+
+        List<SubtitleSegment> cleanOcr = new ArrayList<>();
+        for (SubtitleSegment o : ocr) {
+            if (o == null || o.getChu() == null) continue;
+            String raw = o.getChu().trim();
+            if (raw.contains("未经许可") || raw.contains("不得翻唱") || raw.contains("翻唱或使用")) continue;
+            String on = normalizeForCompare(raw);
+            double dur = o.getKt() - o.getBd();
+            if (on.isEmpty() || dur < 0.35) continue;
+            if (cjkMode) {
+                int cjkCount = countCjkChars(raw);
+                if (cjkCount == 0) continue;
+                if (cjkCount == 1 && (dur < 0.45 || raw.length() > 3)) continue;
+            } else if (on.length() < 2 || dur < 0.55) {
+                continue;
+            }
+            cleanOcr.add(new SubtitleSegment(0, o.getBd(), o.getKt(), raw));
+        }
+
+        if (cleanOcr.size() >= 6 && (base.isEmpty() || cleanOcr.size() >= (int) Math.ceil(base.size() * 0.45))) {
+            List<SubtitleSegment> result = new ArrayList<>(cleanOcr);
+            for (SubtitleSegment w : base) {
+                if (w == null || w.getChu() == null) continue;
+                double wDur = Math.max(0.1, w.getKt() - w.getBd());
+                String wn = normalizeForCompare(w.getChu());
+                if (wn.isEmpty() || wDur < 0.4) continue;
+
+                double ov = 0.0;
+                boolean hasSimilarOcr = false;
+                for (SubtitleSegment o : cleanOcr) {
+                    ov += Math.max(0, Math.min(w.getKt(), o.getKt()) - Math.max(w.getBd(), o.getBd()));
+                    if (!hasSimilarOcr && Math.abs(o.getBd() - w.getBd()) <= 12.0
+                            && isTextRoughlySimilar(wn, normalizeForCompare(o.getChu()))) {
+                        hasSimilarOcr = true;
+                    }
+                }
+                if (ov / wDur < 0.25 && !hasSimilarOcr) {
+                    result.add(new SubtitleSegment(0, w.getBd(), w.getKt(), w.getChu().trim()));
+                }
+            }
+            return normalizeAndRenumber(result);
+        }
+
         double[] origBd = new double[base.size()];
         double[] origKt = new double[base.size()];
         boolean[] snapped = new boolean[base.size()];
@@ -168,10 +215,8 @@ public class SubtitleService {
             origKt[i] = base.get(i).getKt();
         }
         List<SubtitleSegment> result = new ArrayList<>(base);
-        for (SubtitleSegment o : ocr) {
-            if (o == null || o.getChu() == null) continue;
-            String raw = o.getChu().trim();
-            if (raw.contains("未经许可") || raw.contains("不得翻唱") || raw.contains("翻唱或使用")) continue;
+        for (SubtitleSegment o : cleanOcr) {
+            String raw = o.getChu();
             String on = normalizeForCompare(raw);
             double dur = o.getKt() - o.getBd();
             if (on.length() < 2 || dur < 0.55) continue;
@@ -220,6 +265,10 @@ public class SubtitleService {
                 }
             }
         }
+        return normalizeAndRenumber(result);
+    }
+
+    private static List<SubtitleSegment> normalizeAndRenumber(List<SubtitleSegment> result) {
         result.sort(java.util.Comparator.comparingDouble(SubtitleSegment::getBd));
         for (int i = 0; i < result.size(); i++) {
             SubtitleSegment cur = result.get(i);
@@ -240,6 +289,23 @@ public class SubtitleService {
             cur.setIndex(i + 1);
         }
         return result;
+    }
+
+    private static boolean isTextRoughlySimilar(String a, String b) {
+        if (a == null || b == null || a.isEmpty() || b.isEmpty()) return false;
+        if (a.equals(b)) return true;
+        int minLen = Math.min(a.length(), b.length());
+        if (minLen >= 2 && (a.contains(b) || b.contains(a))) return true;
+        if (a.length() >= 3 && b.length() >= 3) {
+            java.util.Set<Character> setA = new java.util.HashSet<>();
+            for (int i = 0; i < a.length(); i++) setA.add(a.charAt(i));
+            int shared = 0;
+            for (int i = 0; i < b.length(); i++) {
+                if (setA.contains(b.charAt(i))) shared++;
+            }
+            return (shared / (double) Math.max(a.length(), b.length())) >= 0.55;
+        }
+        return false;
     }
 
     private static int countCjkChars(String s) {

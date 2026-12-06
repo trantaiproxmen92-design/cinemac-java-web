@@ -39,13 +39,31 @@ public class RapidOcrService {
         cleanupDir(framesDir);
         Files.createDirectories(framesDir);
 
-        int x = settings.getBlurW() > 0 ? Math.max(0, Math.min(99, settings.getBlurX())) : 8;
-        int rawY = settings.getBlurH() > 0 ? Math.max(0, Math.min(99, settings.getBlurY())) : 78;
-        int w = settings.getBlurW() > 0 ? Math.max(1, Math.min(100 - x, settings.getBlurW())) : Math.min(84, 100 - x);
-        int rawH = settings.getBlurH() > 0 ? Math.max(1, Math.min(100 - rawY, settings.getBlurH())) : Math.min(18, 100 - rawY);
-        // Ensure thin blur bars (e.g. 5%) get padded slightly so OCR captures tall or 2-line hardsubs cleanly
-        int h = Math.max(rawH, Math.min(100, 12));
-        int y = (h > rawH) ? Math.max(0, Math.min(100 - h, rawY - (h - rawH) / 2)) : rawY;
+        int x;
+        int w;
+        if (settings.isBlurEnabled() && settings.getBlurW() >= 45) {
+            x = Math.max(0, Math.min(99, settings.getBlurX()));
+            w = Math.max(1, Math.min(100 - x, settings.getBlurW()));
+        } else {
+            x = 4;
+            w = 92;
+        }
+
+        int h;
+        int y;
+        if (settings.isBlurEnabled() && settings.getBlurH() > 0) {
+            int rawY = Math.max(0, Math.min(99, settings.getBlurY()));
+            int rawH = Math.max(1, Math.min(100 - rawY, settings.getBlurH()));
+            // Ensure thin blur bars (e.g. 5%) get padded slightly so OCR captures tall or 2-line hardsubs cleanly
+            h = Math.max(rawH, Math.min(100, 14));
+            y = Math.max(0, Math.min(100 - h, rawY - (h - rawH) / 2));
+        } else {
+            int centerY = (settings.getBlurY() >= 55 && settings.getBlurY() <= 92)
+                    ? (settings.getBlurY() + Math.max(0, settings.getBlurH()) / 2)
+                    : 82;
+            h = 18;
+            y = Math.max(0, Math.min(100 - h, centerY - h / 2));
+        }
 
         String vf = String.format(Locale.ROOT,
                 "fps=%.2f,crop=iw*%d/100:ih*%d/100:iw*%d/100:ih*%d/100", fps, w, h, x, y);
@@ -161,7 +179,11 @@ public class RapidOcrService {
 
     private static String cleanOcrText(String raw) {
         if (raw == null) return "";
-        return raw.replaceAll("\\s+", " ").trim();
+        String cleaned = raw.replaceAll("\\s+", " ").trim();
+        if (cleaned.contains("未经许可") || cleaned.contains("不得翻唱") || cleaned.contains("翻唱或使用")) {
+            return "";
+        }
+        return cleaned;
     }
 
     private static double similarity(String a, String b) {

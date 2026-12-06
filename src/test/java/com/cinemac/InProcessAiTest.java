@@ -202,4 +202,69 @@ class InProcessAiTest {
         assertTrue(processed.get(0).getKt() >= 6.0 && processed.get(0).getKt() <= 7.1,
                 "Split should snap near the 6.5s valley, got kt=" + processed.get(0).getKt());
     }
+
+    @Test
+    void hardsubRichOcrAnchorsDriftedWhisperAndTrimWavSilenceWorks(@TempDir Path tempDir) throws Exception {
+        List<SubtitleSegment> whisper = List.of(
+                new SubtitleSegment(1, 0.3, 2.5, "爸爸,是爸爸。"),
+                new SubtitleSegment(2, 18.0, 20.8, "哥,我妈妈的判决下来了。"),
+                new SubtitleSegment(3, 47.6, 50.0, "不,我凉水破了。"),
+                new SubtitleSegment(4, 53.79, 56.04, "是个千金。"),
+                new SubtitleSegment(5, 68.79, 70.56, "天生,"),
+                new SubtitleSegment(6, 73.65, 75.30, "有你,"),
+                new SubtitleSegment(7, 82.5, 84.2, "学满什么啊,")
+        );
+        List<SubtitleSegment> ocr = List.of(
+                new SubtitleSegment(1, 2.33, 3.00, "是爸爸"),
+                new SubtitleSegment(2, 19.33, 20.67, "我妈妈的判决下来了"),
+                new SubtitleSegment(3, 60.33, 61.00, "恭喜顾先生"),
+                new SubtitleSegment(4, 61.00, 62.00, "母女平安"),
+                new SubtitleSegment(5, 62.00, 62.80, "是个千金"),
+                new SubtitleSegment(6, 70.60, 71.40, "言深"),
+                new SubtitleSegment(7, 82.53, 84.24, "圆满什么啊")
+        );
+
+        List<SubtitleSegment> merged = com.cinemac.service.SubtitleService.mergeOcrIntoWhisper(whisper, ocr, "zh");
+        assertTrue(merged.stream().anyMatch(s -> "恭喜顾先生".equals(s.getChu()) && Math.abs(s.getBd() - 60.33) < 0.05));
+        assertTrue(merged.stream().anyMatch(s -> "母女平安".equals(s.getChu()) && Math.abs(s.getBd() - 61.00) < 0.05));
+        assertEquals(1, merged.stream().filter(s -> s.getChu().contains("是个千金")).count());
+        assertTrue(merged.stream().anyMatch(s -> "是个千金".equals(s.getChu()) && Math.abs(s.getBd() - 62.00) < 0.05),
+                "OCR hardsub timestamp 62.00 should override drifted 53.79");
+        assertTrue(merged.stream().anyMatch(s -> "言深".equals(s.getChu()) && Math.abs(s.getBd() - 70.60) < 0.05));
+        assertTrue(merged.stream().anyMatch(s -> s.getChu().contains("有你")),
+                "Non-overlapping Whisper gap segment should still be retained");
+        assertEquals(0, merged.stream().filter(s -> s.getChu().contains("学满什么啊")).count());
+
+        // Synthetic 16kHz mono PCM16 WAV: 200ms silence + 400ms tone + 200ms silence (total 0.80s)
+        int sr = 16000;
+        int totalSamples = (int) (sr * 0.80);
+        short[] pcm = new short[totalSamples];
+        for (int i = (int) (sr * 0.20); i < (int) (sr * 0.60); i++) {
+            pcm[i] = (short) (Math.sin(2 * Math.PI * 440 * i / (double) sr) * 10000);
+        }
+        ByteBuffer wavBuf = ByteBuffer.allocate(44 + totalSamples * 2).order(ByteOrder.LITTLE_ENDIAN);
+        wavBuf.put("RIFF".getBytes(StandardCharsets.US_ASCII));
+        wavBuf.putInt(36 + totalSamples * 2);
+        wavBuf.put("WAVE".getBytes(StandardCharsets.US_ASCII));
+        wavBuf.put("fmt ".getBytes(StandardCharsets.US_ASCII));
+        wavBuf.putInt(16);
+        wavBuf.putShort((short) 1);
+        wavBuf.putShort((short) 1);
+        wavBuf.putInt(sr);
+        wavBuf.putInt(sr * 2);
+        wavBuf.putShort((short) 2);
+        wavBuf.putShort((short) 16);
+        wavBuf.put("data".getBytes(StandardCharsets.US_ASCII));
+        wavBuf.putInt(totalSamples * 2);
+        for (short s : pcm) wavBuf.putShort(s);
+
+        Path wavPath = tempDir.resolve("piper_silence.wav");
+        Files.write(wavPath, wavBuf.array());
+        VoiceoverService.trimWavSilence(wavPath);
+
+        long dataBytes = Files.size(wavPath) - 44;
+        double trimmedDur = (dataBytes / 2.0) / sr;
+        assertTrue(trimmedDur < 0.55 && trimmedDur > 0.38,
+                "Expected trimmed WAV duration ~0.46s, got: " + trimmedDur);
+    }
 }
