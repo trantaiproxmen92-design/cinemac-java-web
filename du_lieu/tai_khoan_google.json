@@ -7,7 +7,7 @@
     "enabledAiStudio" : true,
     "tabCount" : 2,
     "linkPrompt" : "https://aistudio.google.com/prompts/new_chat",
-    "status" : "Sẵn sàng chạy ngầm (Port 9222)"
+    "status" : "Đang mở cửa sổ đăng nhập Gmail — hãy đăng nhập rồi bấm Xác Nhận"
   },
   "2" : {
     "id" : "2",

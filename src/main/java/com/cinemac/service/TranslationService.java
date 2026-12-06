@@ -210,6 +210,16 @@ public class TranslationService {
             String videoTitle,
             Consumer<String> progressLog
     ) throws Exception {
+        return translateSegments(segments, settings, videoTitle, null, progressLog);
+    }
+
+    public List<SubtitleSegment> translateSegments(
+            List<SubtitleSegment> segments,
+            StudioSettings settings,
+            String videoTitle,
+            Path videoPath,
+            Consumer<String> progressLog
+    ) throws Exception {
         if (segments == null || segments.isEmpty()) {
             appLog.warn("Translate", "Không có câu phụ đề nào để dịch.");
             return segments;
@@ -227,22 +237,27 @@ public class TranslationService {
         }
 
         List<String> readyAccounts = cdpService.getReadyAccountIds();
-        List<SubtitleSegment> prevTail = List.of();
 
+        // Pass 1 (Master v4.0): 6-frame visual inspection + Glossary/Entity Lock JSON
+        progressLog.accept("Lần 1 (Master v4.0): Đang phân tích khung hình & khóa thực thể / xưng hô...");
+        Map<String, Object> lockedGlossary = runPass1GlossaryLock(
+                segments, settings, videoTitle, videoPath, apiKeys, readyAccounts);
+
+        List<SubtitleSegment> prevTail = List.of();
         for (int c = 0; c < chunks.size(); c++) {
             if (Thread.currentThread().isInterrupted()) {
                 throw new InterruptedException("Đã dừng dịch theo yêu cầu.");
             }
             List<SubtitleSegment> chunk = chunks.get(c);
-            String prompt = buildPrompt(chunk, prevTail, settings, videoTitle);
-            String msg = "Đang dịch cụm " + (c + 1) + "/" + chunks.size() + " (" + chunk.size() + " câu) qua " + settings.getAiProvider() + "...";
+            String prompt = buildPrompt(chunk, prevTail, settings, videoTitle, lockedGlossary);
+            String msg = "Lần 2 (Master v4.0): Đang dịch cụm " + (c + 1) + "/" + chunks.size() + " (" + chunk.size() + " câu) qua " + settings.getAiProvider() + "...";
             progressLog.accept(msg);
             appLog.info("Translate", msg);
 
             String responseText;
             if ("gemini_api".equals(settings.getAiProvider())) {
                 String key = apiKeys.get(c % apiKeys.size());
-                responseText = callGeminiApi(key, settings, prompt);
+                responseText = callGeminiApi(key, settings, prompt, null);
             } else {
                 String accId = readyAccounts.get(c % readyAccounts.size());
                 responseText = cdpService.runPromptOnAiStudio(accId, prompt, settings.getTimeoutSec());
@@ -299,7 +314,7 @@ public class TranslationService {
         temp.setModel(model != null && !model.isBlank() ? model : "gemini-2.5-flash");
         temp.setTimeoutSec(20);
         long t0 = System.currentTimeMillis();
-        String reply = callGeminiApi(apiKey.trim(), temp, "Reply with exactly: OK");
+        String reply = callGeminiApi(apiKey.trim(), temp, "Reply with exactly: OK", null);
         long elapsedMs = System.currentTimeMillis() - t0;
         return Map.of(
                 "ok", !reply.isBlank(),
@@ -337,136 +352,190 @@ public class TranslationService {
         return Paths.get(props.getDataDir(), "bo_dem", jobId + "_translated.json").toAbsolutePath().normalize();
     }
 
-    private String buildPrompt(List<SubtitleSegment> chunk, List<SubtitleSegment> prevTail, StudioSettings settings) {
-        return buildPrompt(chunk, prevTail, settings, "");
+    private Map<String, Object> runPass1GlossaryLock(
+            List<SubtitleSegment> segments,
+            StudioSettings settings,
+            String videoTitle,
+            Path videoPath,
+            List<String> apiKeys,
+            List<String> readyAccounts
+    ) {
+        String cleanTitle = stripVideoExtension(videoTitle);
+        Path storyboardPng = (videoPath != null && "gemini_api".equals(settings.getAiProvider()))
+                ? extractSixFrameStoryboard(videoPath)
+                : null;
+        try {
+            String pass1Prompt = buildPass1Prompt(segments, cleanTitle, storyboardPng != null);
+            String raw;
+            if ("gemini_api".equals(settings.getAiProvider())) {
+                raw = callGeminiApi(apiKeys.get(0), settings, pass1Prompt, storyboardPng);
+            } else {
+                raw = cdpService.runPromptOnAiStudio(readyAccounts.get(0), pass1Prompt, settings.getTimeoutSec());
+            }
+            Map<String, Object> parsed = extractFirstJsonObject(raw);
+            if (!parsed.isEmpty()) {
+                appLog.info("Translate", "Lần 1 (Master v4.0) đã khóa thực thể: "
+                        + parsed.getOrDefault("ten_video_chuan_viet", cleanTitle));
+                return parsed;
+            }
+        } catch (Exception e) {
+            appLog.warn("Translate", "Lần 1 (Master v4.0) fallback hồ sơ mặc định: " + e.getMessage());
+        } finally {
+            if (storyboardPng != null) {
+                try { Files.deleteIfExists(storyboardPng); } catch (Exception ignored) {}
+            }
+        }
+        return new LinkedHashMap<>();
+    }
+
+    private Path extractSixFrameStoryboard(Path videoPath) {
+        if (videoPath == null || !Files.isRegularFile(videoPath)) return null;
+        try {
+            Path outPng = Files.createTempFile("cinemac_6frames_", ".png");
+            Process p = new ProcessBuilder(
+                    props.getFfmpegPath(), "-y", "-i", videoPath.toString(),
+                    "-vf", "thumbnail=n=48,scale=320:-1,tile=3x2",
+                    "-frames:v", "1", outPng.toString()
+            ).redirectErrorStream(true).start();
+            p.getInputStream().readAllBytes();
+            if (p.waitFor() == 0 && Files.isRegularFile(outPng) && Files.size(outPng) > 1000) {
+                return outPng;
+            }
+            Files.deleteIfExists(outPng);
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private String buildPass1Prompt(List<SubtitleSegment> segments, String cleanTitle, boolean hasImage) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("Bạn là Tổng Đạo diễn Biên dịch Đa Chủ Đề, Chuyên gia Nhận diện Khung hình Thực tế & Xử lý Lỗi Phương Ngữ ASR/OCR Trung - Việt (Master v4.0).\n")
+          .append("Nhiệm vụ: ").append(hasImage ? "Quan sát bảng 6 khung hình thực tế của video đính kèm KẾT HỢP đọc" : "Đọc")
+          .append(" toàn bộ kịch bản tiếng Trung bên dưới để xuất ra DUY NHẤT một đối tượng JSON làm quy chuẩn khóa thực thể xuyên suốt toàn video:\n")
+          .append("{\n")
+          .append("\"the_loai\": \"Chọn đúng 1 trong 11 Chủ đề Hot\",\n")
+          .append("\"thoi_dai_va_boi_canh\": \"Mô tả thời đại và hành động thật\",\n")
+          .append("\"ten_video_chuan_viet\": \"Tiêu đề tiếng Việt chuẩn xác đúng 100% nội dung thật\",\n")
+          .append("\"giong_van\": \"Tông giọng tiếng Việt bản địa tự nhiên nhất\",\n")
+          .append("\"sinh_vat_va_vat_the\": {\"từ_gốc_hoặc_vật_thể\": \"tên_gọi_tiếng_Việt_chính_xác\"},\n")
+          .append("\"sua_loi_asr\": {\"chữ_sai_do_ASR_hoặc_phương_ngữ\": \"chữ_đúng_thực_tế -> nghĩa_tiếng_Việt_chuẩn_ngữ_cảnh\"},\n")
+          .append("\"bang_xung_ho_va_ten_rieng\": [{\"ten_goc\": \"...\", \"ten_chuan_viet\": \"...\", \"vai_tro_gioi_tinh\": \"...\", \"quy_tac_xung_ho\": \"...\"}]\n")
+          .append("}\n")
+          .append("NGUYÊN TẮC KHÓA THỰC THỂ & BẮT LỖI ASR:\n")
+          .append("- Phim truyện/Cổ trang/Tu tiên/Tổng tài giữ Hán Việt viết hoa (李昊 -> Lý Hạo, 柳如烟 -> Liễu Như Yên); Vlog nông thôn/Hài Việt hóa gần gũi.\n")
+          .append("- Thủy hải sản: 黄鳝(con lươn đồng), 泥鳅(cá chạch), 甲鱼(con ba ba), 黄颡鱼(cá ngạnh), 小白条(cá mương); 1 斤=0,5kg, 1 两=50g.\n")
+          .append("- Chỉ xuất DUY NHẤT khối JSON hợp lệ, không viết lời giải thích ngoài JSON.\n");
+        if (!cleanTitle.isEmpty()) {
+            sb.append("Tên tệp video hiện tại (chỉ tham khảo): «").append(cleanTitle).append("»\n");
+        }
+        int limit = Math.min(segments.size(), 160);
+        sb.append("Kịch bản gốc trích xuất ASR/OCR (").append(limit).append(" câu):\n");
+        for (int i = 0; i < limit; i++) {
+            SubtitleSegment s = segments.get(i);
+            sb.append("[").append(s.getIndex()).append("] ").append(preFilter(s.getChu())).append("\n");
+        }
+        return sb.toString();
+    }
+
+    private Map<String, Object> extractFirstJsonObject(String text) {
+        if (text == null || text.isBlank()) return Map.of();
+        int open = text.indexOf('{');
+        int close = text.lastIndexOf('}');
+        if (open >= 0 && close > open) {
+            try {
+                return mapper.readValue(text.substring(open, close + 1), new TypeReference<>() {});
+            } catch (Exception ignored) {}
+        }
+        return Map.of();
     }
 
     private String buildPrompt(List<SubtitleSegment> chunk, List<SubtitleSegment> prevTail,
-                               StudioSettings settings, String videoTitle) {
+                               StudioSettings settings, String videoTitle, Map<String, Object> lockedGlossary) {
         String srcCode = nonBlank(settings.getSourceLang(), "zh");
         String tgtCode = nonBlank(settings.getTargetLang(), "vi");
         String srcName = LANG_NAMES.getOrDefault(srcCode, srcCode);
         String tgtName = LANG_NAMES.getOrDefault(tgtCode, tgtCode);
         boolean isZhToVi = ("zh".equalsIgnoreCase(srcCode) || "auto".equalsIgnoreCase(srcCode))
                 && "vi".equalsIgnoreCase(tgtCode);
-        String outField = "vi".equalsIgnoreCase(tgtCode) ? "vi" : "tr";
 
         String cleanTitle = stripVideoExtension(videoTitle);
         TopicProfile profile = resolveEffectiveTopic(nonBlank(settings.getHotTopic(), "auto"), cleanTitle);
         String genreHint = GENRE_HINTS.getOrDefault(nonBlank(settings.getGenre(), "auto"), GENRE_HINTS.get("auto"));
         String roleMode = nonBlank(settings.getRoleTagMode(), "clean");
 
-        // Build Glossary Lock profile dynamically from settings.glossary
-        Map<String, String> suaLoiAsr = new LinkedHashMap<>();
-        List<String> nameLocks = new ArrayList<>();
+        Map<String, Object> glossaryProfile = new LinkedHashMap<>();
+        if (lockedGlossary != null && !lockedGlossary.isEmpty()) {
+            glossaryProfile.putAll(lockedGlossary);
+        }
         if (settings.getGlossary() != null && !settings.getGlossary().isBlank()) {
-            for (String entry : settings.getGlossary().split("[\\r\\n;]+")) {
-                String trimmed = entry.trim();
-                if (trimmed.isEmpty()) continue;
-                int sep = trimmed.indexOf('=');
-                if (sep < 0) sep = trimmed.indexOf("->");
-                if (sep > 0) {
-                    String k = trimmed.substring(0, sep).trim();
-                    String v = trimmed.substring(sep + (trimmed.charAt(sep) == '=' ? 1 : 2)).trim();
-                    if (!k.isEmpty() && !v.isEmpty()) suaLoiAsr.put(k, v);
-                    nameLocks.add(trimmed);
-                } else {
-                    nameLocks.add(trimmed);
-                }
-            }
+            glossaryProfile.put("tu_dien_nguoi_dung", settings.getGlossary().trim());
+        }
+        if (glossaryProfile.isEmpty()) {
+            glossaryProfile.put("the_loai", !cleanTitle.isEmpty() ? cleanTitle : genreHint);
+            glossaryProfile.put("giong_van", "Khẩu ngữ " + tgtName + " bản địa mượt mà, tròn hơi TTS");
         }
 
-        Map<String, Object> glossaryProfile = new LinkedHashMap<>();
-        glossaryProfile.put("the_loai", !cleanTitle.isEmpty()
-                ? "Tự nhận diện theo tiêu đề «" + cleanTitle + "»"
-                : genreHint);
-        glossaryProfile.put("giong_van", "Khẩu ngữ " + tgtName + " bản địa mượt mà, tròn hơi TTS");
-        glossaryProfile.put("sua_loi_asr", suaLoiAsr);
-        glossaryProfile.put("bang_xung_ho_va_ten_rieng", nameLocks);
-
         StringBuilder sb = new StringBuilder();
-        sb.append("Bạn là Tổng Đạo diễn Biên dịch Lồng tiếng & Kiểm duyệt Nội dung ")
-          .append(srcName).append(" - ").append(tgtName).append(" chuyên nghiệp (Master v3.0).\n")
+        sb.append("Bạn là Tổng Đạo diễn Biên dịch Lồng tiếng & Kiểm duyệt Nội dung Đa Chủ Đề ")
+          .append(srcName).append(" - ").append(tgtName).append(" chuyên nghiệp (Master v4.0).\n")
           .append("Hãy dịch danh sách phụ đề đầu vào sang ").append(tgtName)
-          .append(" dựa trên HỒ SƠ NGỮ CẢNH & KHÓA THUẬT NGỮ (GLOSSARY LOCK) sau:\n")
+          .append(" dựa trên HỒ SƠ NGỮ CẢNH, KHUNG HÌNH THỰC TẾ & KHÓA THỰC THỂ (GLOSSARY LOCK) sau:\n")
           .append(toPrettyJsonQuiet(glossaryProfile)).append("\n");
 
-        sb.append("[CHẾ ĐỘ BƠM PROMPT ĐỘNG MASTER v3.0 — KHÓA THEO CHỦ ĐỀ HOT & NỀN TẢNG]:\n");
+        sb.append("[CHẾ ĐỘ BƠM PROMPT ĐỘNG MASTER v4.0 — KHÓA THỰC THỂ ĐA CHỦ ĐỀ & BỐI CẢNH]:\n");
         sb.append("Chủ đề trọng tâm: «").append(profile.title()).append("»\n");
         sb.append("Văn phong bắt buộc: ").append(profile.style()).append("\n");
         sb.append("Khung xưng hô chuẩn: ").append(profile.pronouns()).append("\n");
-        sb.append("Bảng khóa từ lóng, meme & sửa đồng âm ASR chuyên biệt của chủ đề này:\n")
+        sb.append("Bảng khóa từ lóng, thực thể & sửa đồng âm ASR chuyên biệt:\n")
           .append(toJsonQuiet(profile.slangAndAsrFixes())).append("\n");
-        sb.append("Quy tắc phòng vệ theo Nguồn Nền Tảng: Nguồn tổng hợp dễ bị chèn câu quảng cáo sòng bài/nhà cái lậu giữa tập: tuyệt đối bỏ qua hoặc dịch thành câu chuyển cảnh an toàn nếu sót mẩu quảng cáo web cá cược.\n");
         if (isZhToVi) {
-            sb.append("Uyển ngữ an toàn Bật Kiếm Tiền YouTube (tránh gậy bạo lực/nhạy cảm): ")
+            sb.append("Uyển ngữ an toàn Bật Kiếm Tiền YouTube: ")
               .append(toJsonQuiet(YOUTUBE_SAFE_EUPHEMISMS)).append("\n");
         }
-        if (!cleanTitle.isEmpty()) {
-            sb.append("Tiêu đề gốc của video: «").append(cleanTitle).append("»\n");
+        String displayTitle = glossaryProfile.get("ten_video_chuan_viet") != null
+                ? String.valueOf(glossaryProfile.get("ten_video_chuan_viet")) : cleanTitle;
+        if (!displayTitle.isBlank()) {
+            sb.append("Nội dung & Tiêu đề chuẩn của video: «").append(displayTitle).append("»\n");
         }
         sb.append("Quy tắc thể loại chọn thêm: ").append(genreHint).append("\n");
 
         if ("gender".equals(roleMode)) {
-            sb.append("Chế độ 2 giọng Nam/Nữ: BẮT ĐẦU chuỗi \"").append(outField)
-              .append("\" bằng [NV: Nam] hoặc [NV: Nữ], ví dụ: \"[NV: Nam] Xin chào.\"\n");
+            sb.append("Chế độ 2 giọng Nam/Nữ: BẮT ĐẦU mỗi dòng dịch bằng [NV: Nam] hoặc [NV: Nữ], ví dụ: [1] [NV: Nam] Xin chào.\n");
         } else if ("multi_char".equals(roleMode)) {
-            sb.append("Chế độ phân vai đa nhân vật: BẮT ĐẦU chuỗi \"").append(outField)
-              .append("\" bằng [NV: Tên Nhân Vật | Nam] hoặc [NV: Tên Nhân Vật | Nữ], ví dụ: \"[NV: Tiêu Viêm | Nam] Xin chào.\"\n");
+            sb.append("Chế độ phân vai đa nhân vật: BẮT ĐẦU mỗi dòng dịch bằng [NV: Tên Nhân Vật | Nam] hoặc [NV: Tên Nhân Vật | Nữ].\n");
         } else {
             sb.append("Chế độ 1 giọng đọc xuyên suốt: KHÔNG gắn thẻ [NV: ...] ở đầu dòng.\n");
         }
 
-        sb.append("7 QUY TẮC SỐNG CÒN & MODULE KIỂM DUYỆT AN TOÀN YOUTUBE (VI PHẠM SẼ HỎNG FILE LỒNG TIẾNG TTS):\n")
-          .append("1. ĐỐI CHIẾU CHÍNH XÁC 100% THEO id (BẢO TOÀN CẤU TRÚC SRT — 0% ĐƯỢC KHUYẾT DÒNG):\n")
-          .append("Đầu vào là mảng JSON [{\"id\": số, \"dur\": thời_lượng_giây, \"max_syl\": số_âm_tiết_tối_đa, \"text\": \"...\"}].\n")
-          .append("BẮT BUỘC trả về DUY NHẤT mảng JSON [{\"id\": số, \"").append(outField)
-          .append("\": \"bản dịch\"}] có ĐẦY ĐỦ 100% các id của đầu vào (1-đối-1 tuyệt đối). KHÔNG gộp 2 id, KHÔNG bỏ sót id, KHÔNG để rỗng! Bên trong chuỗi dịch dùng nháy đơn '...' hoặc «...», tuyệt đối KHÔNG dùng ngoặc kép \" chưa escape.\n")
-          .append("2. CHỐNG ĐỨT CÂU & CẤM TREO TỪ CUỐI DÒNG:\n")
-          .append("Đọc lướt các dòng liền kề để chia vế câu tự nhiên sao cho mỗi id đều đọc tròn hơi. CẤM để liên từ/giới từ/số đếm (\"Nhưng\", \"Tuy\", \"Mà\", \"Vì\", \"Bởi\", \"Nếu\", \"Là\", \"Của\", \"Với\", \"Một\") nằm trơ trọi cuối dòng trên.\n")
-          .append("3. KHẨU NGỮ ĐỜI THỰC 100% — KHÔNG DỊCH MÁY CONVERT:\n")
-          .append("Cấm để lọt chữ Hán/Nhật/Hàn hoặc tên Pinyin/tiếng Anh chưa Việt hóa trong bản dịch.\n")
-          .append("4. KIỂM SOÁT MẬT ĐỘ ÂM TIẾT THEO GIÂY (SPS <= 4.5 ÂM TIẾT/GIÂY):\n")
-          .append("Mỗi mục có sẵn dur và max_syl = round(dur * 4.5). Với câu ngắn dur < 1.5s, cắt bớt chủ ngữ/hư từ rườm rà, dùng câu rút gọn sắc bén đúng số âm tiết gợi ý.\n");
-
+        sb.append("7 QUY TẮC SỐNG CÒN & MODULE KHÓA THỰC THỂ BẢN ĐỊA (VI PHẠM SẼ HỎNG FILE LỒNG TIẾNG TTS):\n")
+          .append("1. ĐỐI CHIẾU CHÍNH XÁC 100% THEO DÒNG [ID] (DUY NHẤT 1 ĐỊNH DẠNG — TUYỆT ĐỐI KHÔNG VIẾT JSON):\n")
+          .append("Đầu vào mỗi dòng có dạng: [ID] Câu thoại gốc\n")
+          .append("BẮT BUỘC trả về DUY NHẤT danh sách các dòng theo đúng 1 định dạng:\n")
+          .append("[ID] Bản dịch ").append(tgtName).append("\n")
+          .append("Phải có ĐẦY ĐỦ 100% mọi [ID] của đầu vào (1-đối-1 tuyệt đối, mỗi [ID] trên 1 dòng riêng). TUYỆT ĐỐI CẤM viết JSON, CẤM bọc markdown, CẤM gộp 2 [ID], CẤM bỏ sót [ID]! Sau dòng cuối cùng BẮT BUỘC xuống dòng viết đúng ký hiệu <<<END>>>.\n")
+          .append("2. CHỐNG ĐỨT CÂU & CẤM TREO TỪ CUỐI DÒNG: Chia vế tự nhiên tròn hơi cho TTS, CẤM để liên từ/giới từ/số đếm nằm trơ trọi cuối dòng trên.\n")
+          .append("3. KHẨU NGỮ BẢN ĐỊA 100% — CẤM TIẾNG ANH PHA TẠP & VĂN CONVERT: Cấm để lọt chữ Hán/Nhật/Hàn, Pinyin.\n")
+          .append("4. KIỂM SOÁT MẬT ĐỘ ÂM TIẾT (SPS <= 4.5 ÂM TIẾT/GIÂY): Dịch gọn súc tích khớp thời lượng câu gốc.\n");
         if (isZhToVi) {
-            sb.append("5. MODULE CẤM TỤC TĨU ĐA NGHĨA TIẾNG TRUNG & CỜ BẠC LẬU:\n")
-              .append("Cấm từ thô tục/18+: 操(tổ chức linh đình/lo lắng/thao tác/khí tiết), 干(làm gì/làm việc/chăm chỉ), 日 lẻ(hôm nay/sau này), 下面给你吃(nấu mì cho ăn), 叫床(gọi dậy), 牛逼(quá đỉnh), 绿茶/白莲花(trà xanh/giả nai); nếu sót spam sòng bài/nhà cái (\"澳门新普京\",\"娱乐城\",\"麻将胡了\",\"中文字幕\"), dịch thành câu chuyển cảnh ngắn (\"Thời gian thấm thoắt trôi đi...\").\n")
-              .append("6. CHỐNG LẠC ĐỀ ĐA NGÁCH & SỬA ĐỒNG ÂM ASR:\n")
-              .append("Tự quy chiếu Pinyin nếu gặp từ vô nghĩa do nhận diện giọng nói (ASR) nhầm âm đồng âm rồi dịch đúng nghĩa ngữ cảnh.\n");
+            sb.append("5. MODULE CẤM TỪ TỤC TĨU & CỜ BẠC LẬU: 操(tổ chức linh đình/lo lắng/thao tác/khí tiết), 干(làm gì/làm việc), 日 lẻ(hôm nay/sau này), 绿茶(trà xanh), 白莲花(giả nai); spam nhà cái đổi thành câu chuyển cảnh trung tính.\n")
+              .append("6. KHÓA CHẶT ĐỊA DANH, ĐƠN VỊ (1 斤=0,5kg, 1 两=50g) & ĐỒNG ÂM ASR theo Hồ sơ Glossary Lock ở trên.\n");
         }
-        sb.append("7. ĐỊNH DẠNG ĐẦU RA: CHỈ TRẢ VỀ MẢNG JSON HỢP LỆ [{\"id\": ..., \"").append(outField)
-          .append("\": \"...\"}], không bọc lời chào hay giải thích.\n");
+        sb.append("7. CHỈ XUẤT CÁC DÒNG [ID] Bản dịch VÀ KẾT THÚC BẰNG <<<END>>>.\n");
 
         if (prevTail != null && !prevTail.isEmpty()) {
-            List<Map<String, Object>> ctxList = new ArrayList<>(prevTail.size());
-            String srcKey = "zh".equalsIgnoreCase(srcCode) ? "zh" : "src";
+            sb.append("\nNgữ cảnh 5 câu trước (CHỈ ĐỌC ĐỂ NỐI MẠCH CÂU & KHÓA XƯNG HÔ, KHÔNG xuất lại):\n");
             for (SubtitleSegment prev : prevTail) {
-                Map<String, Object> item = new LinkedHashMap<>();
-                item.put("id", prev.getIndex());
-                item.put(srcKey, prev.getChu() != null ? prev.getChu().trim() : "");
-                item.put(outField, prev.getTranslated() != null && !prev.getTranslated().isBlank()
-                        ? prev.getTranslated() : prev.getChu());
-                ctxList.add(item);
+                String tr = prev.getTranslated() != null && !prev.getTranslated().isBlank()
+                        ? prev.getTranslated() : prev.getChu();
+                sb.append("[").append(prev.getIndex()).append("] ").append(tr).append("\n");
             }
-            sb.append("\nNgữ cảnh 5 câu trước (CHỈ ĐỌC ĐỂ NỐI MẠCH CÂU & KHÓA XƯNG HÔ/TÊN RIÊNG, KHÔNG xuất lại trong JSON):\n")
-              .append(toJsonQuiet(ctxList)).append("\n");
         }
 
-        List<Map<String, Object>> inputRows = new ArrayList<>(chunk.size());
+        sb.append("\nDỊCH ĐẦY ĐỦ ").append(chunk.size())
+          .append(" DÒNG SAU SANG ").append(tgtName.toUpperCase(Locale.ROOT))
+          .append(" (MỖI DÒNG VIẾT ĐÚNG [ID] Bản dịch, KHÔNG VIẾT JSON, CUỐI CÙNG GHI <<<END>>>):\n");
         for (SubtitleSegment seg : chunk) {
-            double dur = Math.max(0.4, Math.round((seg.getKt() - seg.getBd()) * 100.0) / 100.0);
-            int maxSyl = Math.max(4, (int) Math.round(dur * 4.5));
-            Map<String, Object> row = new LinkedHashMap<>();
-            row.put("id", seg.getIndex());
-            row.put("dur", dur);
-            row.put("max_syl", maxSyl);
-            row.put("text", preFilter(seg.getChu()));
-            inputRows.add(row);
+            sb.append("[").append(seg.getIndex()).append("] ").append(preFilter(seg.getChu())).append("\n");
         }
-        sb.append("\nHãy dịch đầy đủ ").append(chunk.size())
-          .append(" dòng sau và trả về đúng JSON Schema [{\"id\": số, \"").append(outField).append("\": \"...\"}]:\n")
-          .append(toJsonQuiet(inputRows)).append("\n");
         return sb.toString();
     }
 
@@ -538,30 +607,29 @@ public class TranslationService {
     private void applyTranslatedResponse(List<SubtitleSegment> chunk, String responseText) {
         Map<Integer, String> parsed = new HashMap<>();
         if (responseText != null && !responseText.isBlank()) {
-            // 1) Preferred Master v3.0 JSON array output (including inside ```json blocks)
-            parseJsonArrayResponse(responseText, parsed);
-
-            // 2) Per-object regex recovery if JSON array had truncation / syntax blemishes
-            if (parsed.size() < chunk.size()) {
-                extractJsonObjectsByRegex(responseText, JSON_OBJ_PAIR_PATTERN, 1, 2, parsed);
-                extractJsonObjectsByRegex(responseText, JSON_OBJ_PAIR_REV_PATTERN, 2, 1, parsed);
-            }
-
-            // 3) Legacy [STT] line fallback for any remaining unmatched rows
-            if (parsed.size() < chunk.size()) {
-                for (String line : responseText.split("\\R")) {
-                    Matcher m = LINE_PATTERN.matcher(line.trim());
-                    if (m.matches()) {
-                        int id = Integer.parseInt(m.group(1));
-                        if (!parsed.containsKey(id)) {
-                            String val = m.group(2).trim();
-                            if (val.endsWith("**") && !val.startsWith("**")) {
-                                val = val.substring(0, val.length() - 2).trim();
-                            }
-                            parsed.put(id, val);
+            String cleaned = responseText.replace("<<<END>>>", "");
+            // 1) Master v4.0 [ID] line-by-line format
+            for (String line : cleaned.split("\\R")) {
+                Matcher m = LINE_PATTERN.matcher(line.trim());
+                if (m.matches()) {
+                    int id = Integer.parseInt(m.group(1));
+                    if (!parsed.containsKey(id)) {
+                        String val = m.group(2).trim();
+                        if (val.endsWith("**") && !val.startsWith("**")) {
+                            val = val.substring(0, val.length() - 2).trim();
                         }
+                        parsed.put(id, val);
                     }
                 }
+            }
+
+            // 2) JSON array fallback if AI output JSON instead of [ID] lines
+            if (parsed.size() < chunk.size()) {
+                parseJsonArrayResponse(cleaned, parsed);
+            }
+            if (parsed.size() < chunk.size()) {
+                extractJsonObjectsByRegex(cleaned, JSON_OBJ_PAIR_PATTERN, 1, 2, parsed);
+                extractJsonObjectsByRegex(cleaned, JSON_OBJ_PAIR_REV_PATTERN, 2, 1, parsed);
             }
         }
         int matched = 0;
@@ -707,13 +775,19 @@ public class TranslationService {
         return keys;
     }
 
-    private String callGeminiApi(String apiKey, StudioSettings settings, String prompt) throws Exception {
+    private String callGeminiApi(String apiKey, StudioSettings settings, String prompt, Path imagePng) throws Exception {
         String model = nonBlank(settings.getModel(), "gemini-2.5-flash");
         String url = "https://generativelanguage.googleapis.com/v1beta/models/"
                 + model + ":generateContent?key=" + apiKey.trim();
 
+        List<Map<String, Object>> parts = new ArrayList<>();
+        parts.add(Map.of("text", prompt));
+        if (imagePng != null && Files.isRegularFile(imagePng)) {
+            String b64 = Base64.getEncoder().encodeToString(Files.readAllBytes(imagePng));
+            parts.add(Map.of("inline_data", Map.of("mime_type", "image/png", "data", b64)));
+        }
         Map<String, Object> body = Map.of(
-                "contents", List.of(Map.of("parts", List.of(Map.of("text", prompt))))
+                "contents", List.of(Map.of("parts", parts))
         );
         HttpRequest req = HttpRequest.newBuilder(URI.create(url))
                 .header("Content-Type", "application/json")

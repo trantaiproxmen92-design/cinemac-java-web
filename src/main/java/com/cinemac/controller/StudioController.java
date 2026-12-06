@@ -1010,7 +1010,8 @@ public class StudioController {
                 return true;
             }
             emit(job, "Đã có " + job.getSegments().size() + " câu. Đang dịch qua " + settings.getAiProvider() + "...", 40);
-            translationService.translateSegments(job.getSegments(), settings, job.getFileName(), msg -> emit(job, msg, 55));
+            translationService.translateSegments(job.getSegments(), settings, job.getFileName(),
+                    Paths.get(job.getInputPath()), msg -> emit(job, msg, 55));
             translationService.saveCheckpoint(job.getId(), job.getSegments());
             long okCount = job.getSegments().stream().filter(SubtitleSegment::isTranslatedOk).count();
             job.setStatus("Đã dịch xong (" + okCount + "/" + job.getSegments().size() + " câu)");
