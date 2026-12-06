@@ -361,7 +361,7 @@ public class TranslationService {
             List<String> readyAccounts
     ) {
         String cleanTitle = stripVideoExtension(videoTitle);
-        Path storyboardPng = (videoPath != null && "gemini_api".equals(settings.getAiProvider()))
+        Path storyboardPng = (videoPath != null)
                 ? extractSixFrameStoryboard(videoPath)
                 : null;
         try {
@@ -370,7 +370,7 @@ public class TranslationService {
             if ("gemini_api".equals(settings.getAiProvider())) {
                 raw = callGeminiApi(apiKeys.get(0), settings, pass1Prompt, storyboardPng);
             } else {
-                raw = cdpService.runPromptOnAiStudio(readyAccounts.get(0), pass1Prompt, settings.getTimeoutSec());
+                raw = cdpService.runPromptOnAiStudio(readyAccounts.get(0), pass1Prompt, settings.getTimeoutSec(), storyboardPng);
             }
             Map<String, Object> parsed = extractFirstJsonObject(raw);
             if (!parsed.isEmpty()) {

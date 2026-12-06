@@ -23,6 +23,8 @@ du_lieu/tools/*
 !du_lieu/tools/.gitkeep
 du_lieu/piper_venv/
 du_lieu/hongguo_anonymous.json
+du_lieu/models/ggml-large-v3.bin
+du_lieu/models/*.tmp
 *.exe
 *.mp4
 *.mkv

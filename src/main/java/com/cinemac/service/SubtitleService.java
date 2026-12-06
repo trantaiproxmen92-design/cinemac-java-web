@@ -108,16 +108,16 @@ public class SubtitleService {
         Path wavPath = tempDir.resolve("audio_16k.wav");
         runProcess(List.of(
                 props.getFfmpegPath(), "-y", "-i", videoPath.toString(),
-                "-vn", "-af", "highpass=f=85,lowpass=f=7600,afftdn=nf=-25",
+                "-vn", "-af", "highpass=f=85,lowpass=f=7600,afftdn=nf=-25,dynaudnorm=f=150:g=15",
                 "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", wavPath.toString()
         ));
 
         StudioSettings whisperSettings = settings;
         if (kepV5) {
-            // Kép v5: Whisper chạy KHÔNG VAD (không bỏ sót câu nhỏ) rồi bù chữ cứng bằng RapidOCR
+            // Kép v5: bật VAD cắt khoảng lặng trước khi đưa vào whisper-jni + bù chữ cứng bằng RapidOCR
             whisperSettings = mapper.convertValue(settings, StudioSettings.class);
-            whisperSettings.setVadEnabled(false);
-            String m = "Kép v5: Whisper No-VAD (" + WhisperInProcessService.sanitizeModelName(settings.getWhisperModel())
+            whisperSettings.setVadEnabled(true);
+            String m = "Kép v5: Whisper BeamSearch+VAD (" + WhisperInProcessService.sanitizeModelName(settings.getWhisperModel())
                     + ") + Bù Chữ Cứng OCR";
             log.accept(m);
             appLog.info("Subtitle", m);

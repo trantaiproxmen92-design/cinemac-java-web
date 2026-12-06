@@ -277,12 +277,13 @@ public class WhisperInProcessService {
     }
 
     private WhisperFullParams buildParams(StudioSettings settings) {
-        WhisperFullParams params = new WhisperFullParams(WhisperSamplingStrategy.GREEDY);
+        WhisperFullParams params = new WhisperFullParams(WhisperSamplingStrategy.BEAN_SEARCH);
         String lang = settings.getSourceLang();
         params.language = (lang == null || lang.isBlank() || "auto".equalsIgnoreCase(lang)) ? null : lang;
         params.translate = false;
         params.nThreads = Math.max(2, Math.min(8, Runtime.getRuntime().availableProcessors() - 2));
-        params.greedyBestOf = 2;
+        params.beamSearchBeamSize = 5;
+        params.beamSearchPatience = 1.0f;
         params.noContext = true;
         params.temperature = 0.0f;
         params.temperatureInc = 0.2f;

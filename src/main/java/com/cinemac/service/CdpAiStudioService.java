@@ -609,6 +609,10 @@ public class CdpAiStudioService {
      * Connects to the running browser's CDP WebSocket and runs a prompt on AI Studio Web.
      */
     public String runPromptOnAiStudio(String accountId, String prompt, int timeoutSec) throws Exception {
+        return runPromptOnAiStudio(accountId, prompt, timeoutSec, null);
+    }
+
+    public String runPromptOnAiStudio(String accountId, String prompt, int timeoutSec, Path imagePng) throws Exception {
         GoogleAccount acc = accounts.get(accountId);
         if (acc == null) {
             throw new NoSuchElementException("Không tìm thấy tài khoản #" + accountId);
@@ -682,6 +686,33 @@ public class CdpAiStudioService {
                     accountId, injectRes, prompt.length(), promptPreview));
             if ("NO_INPUT".equals(injectRes)) {
                 throw new IllegalStateException("Không tìm thấy ô nhập prompt trên AI Studio (có thể chưa đăng nhập Gmail).");
+            }
+            if (imagePng != null && Files.isRegularFile(imagePng)) {
+                try {
+                    String b64 = Base64.getEncoder().encodeToString(Files.readAllBytes(imagePng));
+                    String pasteImgJs = """
+                        (() => {
+                            const b64 = %s;
+                            const bin = atob(b64);
+                            const arr = new Uint8Array(bin.length);
+                            for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+                            const file = new File([arr], 'storyboard_6frames.png', { type: 'image/png' });
+                            const dt = new DataTransfer();
+                            dt.items.add(file);
+                            const target = document.querySelector('textarea[aria-label*="prompt" i], ms-prompt-input-wrapper textarea, textarea, [contenteditable="true"]');
+                            if (!target) return 'NO_TARGET';
+                            target.focus();
+                            const evt = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+                            target.dispatchEvent(evt);
+                            return 'PASTED';
+                        })()
+                        """.formatted(mapper.writeValueAsString(b64));
+                    String pasteRes = cdp.evalString(pasteImgJs);
+                    appLog.info("CDP", "[Acc #" + accountId + "] Đính kèm bảng 6 khung hình: " + pasteRes);
+                    Thread.sleep(1500);
+                } catch (Exception imgEx) {
+                    appLog.warn("CDP", "[Acc #" + accountId + "] Bỏ qua đính kèm ảnh: " + imgEx.getMessage());
+                }
             }
             Thread.sleep(600);
 
