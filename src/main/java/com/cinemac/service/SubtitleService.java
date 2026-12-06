@@ -160,6 +160,13 @@ public class SubtitleService {
         List<SubtitleSegment> base = new ArrayList<>(whisper != null ? whisper : List.of());
         if (ocr == null || ocr.isEmpty()) return base;
         boolean cjkMode = "zh".equalsIgnoreCase(sourceLang) || "ja".equalsIgnoreCase(sourceLang);
+        double[] origBd = new double[base.size()];
+        double[] origKt = new double[base.size()];
+        boolean[] snapped = new boolean[base.size()];
+        for (int i = 0; i < base.size(); i++) {
+            origBd[i] = base.get(i).getBd();
+            origKt[i] = base.get(i).getKt();
+        }
         List<SubtitleSegment> result = new ArrayList<>(base);
         for (SubtitleSegment o : ocr) {
             if (o == null || o.getChu() == null) continue;
@@ -172,9 +179,10 @@ public class SubtitleService {
 
             double overlap = 0;
             boolean similar = false;
-            SubtitleSegment matchedWhisper = null;
+            int matchedIdx = -1;
             double bestDist = Double.MAX_VALUE;
-            for (SubtitleSegment w : base) {
+            for (int i = 0; i < base.size(); i++) {
+                SubtitleSegment w = base.get(i);
                 double ov = Math.max(0, Math.min(w.getKt(), o.getKt()) - Math.max(w.getBd(), o.getBd()));
                 overlap += ov;
                 String wn = normalizeForCompare(w.getChu());
@@ -182,21 +190,35 @@ public class SubtitleService {
                 double dist = Math.abs(w.getBd() - o.getBd());
                 if (textMatch && (ov > 0 || dist <= 14.0) && dist < bestDist) {
                     similar = true;
-                    matchedWhisper = w;
+                    matchedIdx = i;
                     bestDist = dist;
                 }
             }
-            if (matchedWhisper != null) {
+            if (matchedIdx >= 0) {
+                SubtitleSegment matchedWhisper = base.get(matchedIdx);
                 double wDur = matchedWhisper.getKt() - matchedWhisper.getBd();
                 // Nếu Whisper bị lệch mốc (> 2.5s) hoặc kéo dài câu bất thường so với chữ cứng trên màn hình, khóa theo mốc OCR chuẩn
                 if (bestDist > 2.5 || (wDur > dur * 1.5 && wDur - dur > 1.0)) {
                     matchedWhisper.setBd(o.getBd());
                     matchedWhisper.setKt(o.getKt());
+                    snapped[matchedIdx] = true;
                 }
                 continue;
             }
             if (similar || overlap / dur >= 0.4) continue;
             result.add(new SubtitleSegment(0, o.getBd(), o.getKt(), raw));
+        }
+        // Giữ nguyên thứ tự các vế liên tiếp của Whisper nếu câu trước vừa được OCR kéo tiến lên phía trước
+        for (int i = 0; i + 1 < base.size(); i++) {
+            SubtitleSegment prev = base.get(i);
+            SubtitleSegment cur = base.get(i + 1);
+            if (!snapped[i + 1] && (origBd[i + 1] - origKt[i]) <= 1.0 && cur.getBd() < prev.getKt()) {
+                double dur = Math.max(0.45, Math.min(1.8, origKt[i + 1] - origBd[i + 1]));
+                cur.setBd(prev.getKt());
+                if (cur.getKt() <= cur.getBd()) {
+                    cur.setKt(cur.getBd() + dur);
+                }
+            }
         }
         result.sort(java.util.Comparator.comparingDouble(SubtitleSegment::getBd));
         for (int i = 0; i < result.size(); i++) {
