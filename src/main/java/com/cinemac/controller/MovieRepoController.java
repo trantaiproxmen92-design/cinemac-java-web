@@ -2,6 +2,9 @@ package com.cinemac.controller;
 
 import com.cinemac.model.VideoJob;
 import com.cinemac.service.MovieRepoService;
+import org.springframework.core.io.FileSystemResource;
+import org.springframework.core.io.Resource;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -136,5 +139,14 @@ public class MovieRepoController {
         return ResponseEntity.ok()
                 .contentType(MediaType.parseMediaType(payload.contentType()))
                 .body(payload.bytes());
+    }
+
+    @GetMapping("/preview-video")
+    public ResponseEntity<Resource> previewVideo(@RequestParam("url") String url) throws Exception {
+        Path mp4 = repoService.resolveOrPreparePreviewMp4(url);
+        return ResponseEntity.ok()
+                .contentType(MediaType.valueOf("video/mp4"))
+                .header(HttpHeaders.ACCEPT_RANGES, "bytes")
+                .body(new FileSystemResource(mp4));
     }
 }

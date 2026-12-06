@@ -17,6 +17,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
@@ -116,6 +117,7 @@ public class MovieRepoService {
             }
     );
     private final Map<String, DownloadJob> downloadJobs = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Object> previewLocks = new ConcurrentHashMap<>();
     private final ExecutorService jobManagerExecutor = Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r, "repo-dl-mgr");
         t.setDaemon(true);
@@ -1714,10 +1716,8 @@ public class MovieRepoService {
                 "-o", ytOutTemplate.toString()
         ));
         if (url.contains("bilibili.com")) {
-            cmd.add("--referer");
-            cmd.add("https://www.bilibili.com/");
-            cmd.add("--user-agent");
-            cmd.add(USER_AGENT);
+            cmd.add("--http-chunk-size");
+            cmd.add("2M");
         }
         if (ffmpegParent != null && Files.isDirectory(ffmpegParent)) {
             cmd.add("--ffmpeg-location");
@@ -1725,6 +1725,71 @@ public class MovieRepoService {
         }
         cmd.add(url);
         return cmd;
+    }
+
+    public Path resolveOrPreparePreviewMp4(String rawUrl) throws Exception {
+        String url = rawUrl != null ? rawUrl.trim() : "";
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            throw new IllegalArgumentException("URL xem trước không hợp lệ.");
+        }
+        String key = shortSha256Hex(url);
+        Path previewDir = Paths.get(props.getDataDir(), "tam", "repo_preview");
+        Files.createDirectories(previewDir);
+        Path cachedMp4 = previewDir.resolve(key + ".mp4");
+
+        synchronized (previewLocks.computeIfAbsent(key, k -> new Object())) {
+            if (Files.isRegularFile(cachedMp4) && Files.size(cachedMp4) >= 10_000L) {
+                return cachedMp4;
+            }
+            pruneOldPreviewFiles(previewDir, 12);
+
+            String partBaseName = key + ".ytpart";
+            Path ytOutTemplate = previewDir.resolve(partBaseName + ".%(ext)s");
+            Path expectedMp4 = previewDir.resolve(partBaseName + ".mp4");
+            String previewFmt = "bestvideo[height<=480][vcodec^=avc][ext=mp4]+bestaudio[ext=m4a]"
+                    + "/bestvideo[height<=720][vcodec^=avc]+bestaudio/best[height<=720]/best";
+            try {
+                cleanupYtPartFiles(previewDir, partBaseName);
+                ProcessResult res = runProcessSimple(buildYtDlpDownloadCmd(resolveYtDlp(), previewFmt, ytOutTemplate, url));
+                Path produced = locateYtDlpOutput(previewDir, partBaseName, expectedMp4, expectedMp4);
+                if (res.exitCode != 0 || produced == null) {
+                    String errDetail = lastNonBlankLine(res.output);
+                    throw new IllegalStateException("Không tạo được luồng xem trước" + (errDetail.isEmpty() ? "" : ": " + errDetail));
+                }
+                Files.move(produced, cachedMp4, StandardCopyOption.REPLACE_EXISTING);
+                return cachedMp4;
+            } finally {
+                cleanupYtPartFiles(previewDir, partBaseName);
+            }
+        }
+    }
+
+    private static void pruneOldPreviewFiles(Path previewDir, int maxKeep) {
+        try (Stream<Path> s = Files.list(previewDir)) {
+            List<Path> mp4s = s.filter(Files::isRegularFile)
+                    .filter(p -> p.getFileName().toString().endsWith(".mp4"))
+                    .sorted(Comparator.comparingLong(p -> {
+                        try { return Files.getLastModifiedTime(p).toMillis(); } catch (IOException e) { return 0L; }
+                    }))
+                    .toList();
+            int excess = mp4s.size() - maxKeep + 1;
+            for (int i = 0; i < excess; i++) {
+                Files.deleteIfExists(mp4s.get(i));
+            }
+        } catch (IOException ignored) {}
+    }
+
+    private static String shortSha256Hex(String input) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(input.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(16);
+            for (int i = 0; i < 8; i++) {
+                sb.append(String.format(Locale.ROOT, "%02x", digest[i]));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return Integer.toHexString(input.hashCode());
+        }
     }
 
     private static Path locateYtDlpOutput(Path dir, String partBaseName, Path expectedYtMp4, Path partMp4) throws IOException {

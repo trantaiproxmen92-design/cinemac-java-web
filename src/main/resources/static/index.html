@@ -3522,7 +3522,7 @@
       const iframe = document.getElementById('repoIframePlayer');
       const extLink = document.getElementById('repoOpenExternalLink');
       const errEl = document.getElementById('repoVideoErr');
-      if (vid) { vid.pause(); vid.removeAttribute('src'); vid.load(); vid.style.display = 'none'; }
+      if (vid) { vid.onloadeddata = null; vid.onerror = null; vid.pause(); vid.removeAttribute('src'); vid.load(); vid.style.display = 'none'; }
       if (iframe) { iframe.src = 'about:blank'; iframe.style.display = 'none'; }
       if (extLink) { extLink.style.display = 'none'; extLink.removeAttribute('href'); }
       if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
@@ -3531,18 +3531,6 @@
 
     function buildEmbedPlayerUrl(rawUrl) {
       if (!rawUrl || typeof rawUrl !== 'string') return null;
-      const bvidMatch = rawUrl.match(/bilibili\.com\/video\/(BV[0-9A-Za-z]+)/i);
-      if (bvidMatch) {
-        const pMatch = rawUrl.match(/[?&]p=(\d+)/);
-        const page = pMatch ? pMatch[1] : '1';
-        return `https://player.bilibili.com/player.html?bvid=${encodeURIComponent(bvidMatch[1])}&p=${page}&high_quality=1&danmaku=0&autoplay=1`;
-      }
-      const avidMatch = rawUrl.match(/bilibili\.com\/video\/av(\d+)/i);
-      if (avidMatch) {
-        const pMatch = rawUrl.match(/[?&]p=(\d+)/);
-        const page = pMatch ? pMatch[1] : '1';
-        return `https://player.bilibili.com/player.html?aid=${encodeURIComponent(avidMatch[1])}&p=${page}&high_quality=1&danmaku=0&autoplay=1`;
-      }
       const ytMatch = rawUrl.match(/(?:youtube\.com\/watch\?v=|youtu\.be\/)([0-9A-Za-z_-]{11})/);
       if (ytMatch) {
         return `https://www.youtube.com/embed/${encodeURIComponent(ytMatch[1])}?autoplay=1`;
@@ -3550,10 +3538,17 @@
       return null;
     }
 
+    function isProxyPreviewEpisode(ep) {
+      if (!ep || !ep.url) return false;
+      if (ep.url.includes('bilibili.com/video/')) return true;
+      return ep.type === 'ytdlp' && !buildEmbedPlayerUrl(ep.url);
+    }
+
     function playRepoEpisode(ep) {
       if (!ep || !ep.url) return alert('Tập này chưa có đường dẫn phát trực tiếp.');
       const embedUrl = buildEmbedPlayerUrl(ep.url);
-      if (!embedUrl && ep.url.includes('.m3u8') && !ep.url.startsWith('/api/hongguo/stream/')) {
+      const useProxyStream = !embedUrl && isProxyPreviewEpisode(ep);
+      if (!embedUrl && !useProxyStream && ep.url.includes('.m3u8') && !ep.url.startsWith('/api/hongguo/stream/')) {
         return alert('Stream M3U8 cần tải về bằng nút ⬇ TẢI NGAY để xem hoặc đưa sang Studio.');
       }
       const wrap = document.getElementById('repoVideoWrap');
@@ -3562,16 +3557,18 @@
       const extLink = document.getElementById('repoOpenExternalLink');
       const titleEl = document.getElementById('repoVideoTitle');
       const errEl = document.getElementById('repoVideoErr');
+      const cleanTitle = (repoDetail && repoDetail.name ? repoDetail.name + ' · ' : '') + (ep.name || ('Tập ' + ep.index));
       wrap.style.display = 'flex';
       errEl.style.display = 'none';
       errEl.textContent = '';
-      titleEl.textContent = (repoDetail && repoDetail.name ? repoDetail.name + ' · ' : '') + (ep.name || ('Tập ' + ep.index));
 
       if (embedUrl) {
+        vid.onloadeddata = null;
         vid.pause();
         vid.removeAttribute('src');
         vid.load();
         vid.style.display = 'none';
+        titleEl.textContent = cleanTitle;
         iframe.style.display = 'block';
         iframe.src = embedUrl;
         if (extLink) {
@@ -3583,16 +3580,30 @@
 
       iframe.src = 'about:blank';
       iframe.style.display = 'none';
-      if (extLink) { extLink.style.display = 'none'; extLink.removeAttribute('href'); }
       vid.style.display = 'block';
       vid.onerror = () => {
         const err = vid.error;
+        titleEl.textContent = cleanTitle;
         errEl.textContent = (err && err.code === 4)
-          ? 'Trình duyệt không giải mã được codec HEVC/bytevc1. Hãy bấm "⬇ TẢI NGAY" để tải về xem hoặc lồng tiếng.'
+          ? 'Trình duyệt không giải mã được codec hoặc không thể nạp luồng xem trước. Hãy bấm "⬇ TẢI NGAY" để tải về xem.'
           : 'Không thể phát video (MediaError code=' + (err ? err.code : '?') + ')';
         errEl.style.display = 'block';
       };
-      vid.src = ep.url;
+
+      if (useProxyStream) {
+        titleEl.textContent = '⏳ Đang nạp luồng xem trước (480p H.264)... ' + cleanTitle;
+        vid.onloadeddata = () => { titleEl.textContent = cleanTitle; };
+        if (extLink) {
+          extLink.href = ep.url;
+          extLink.style.display = 'inline-flex';
+        }
+        vid.src = '/api/repo/preview-video?url=' + encodeURIComponent(ep.url);
+      } else {
+        vid.onloadeddata = null;
+        titleEl.textContent = cleanTitle;
+        if (extLink) { extLink.style.display = 'none'; extLink.removeAttribute('href'); }
+        vid.src = ep.url;
+      }
       vid.play().catch(() => {});
     }
 
@@ -3628,7 +3639,7 @@
         lbl.style.textOverflow = 'ellipsis';
         lbl.textContent = ep.name || ('Tập ' + ep.index);
         b.appendChild(lbl);
-        if (ep.url && (ep.url.startsWith('/api/hongguo/stream/') || ep.type === 'mp4' || !!buildEmbedPlayerUrl(ep.url))) {
+        if (ep.url && (ep.url.startsWith('/api/hongguo/stream/') || ep.type === 'mp4' || ep.type === 'ytdlp' || !!buildEmbedPlayerUrl(ep.url))) {
           const playSpan = document.createElement('span');
           playSpan.textContent = '▶';
           playSpan.title = 'Xem ngay tập này';
