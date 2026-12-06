@@ -208,17 +208,6 @@ public class CdpAiStudioService {
                     id -> new GoogleAccount(id, "Tài khoản Gmail #" + id, 9221 + numericId));
         }
 
-        if (!headless && isWindows()) {
-            String desktop = detectWindowsDesktopName();
-            if (!"Default".equalsIgnoreCase(desktop) && !"unknown".equalsIgnoreCase(desktop)) {
-                String msg = "Server Java đang chạy trên desktop ẩn (" + desktop + ") nên Windows không thể hiện cửa sổ Edge lên màn hình chính. "
-                        + "Hãy chạy file Chay_CineMac_Java_Web.bat trực tiếp trên Windows Desktop (hoặc mở Mo_Login_Gmail_Acc"
-                        + accountId + ".bat để đăng nhập rồi quay lại bấm '2. Xác Nhận & Chuyển Chạy Ngầm').";
-                appLog.warn("CDP", msg);
-                throw new IllegalStateException(msg);
-            }
-        }
-
         stopBrowser(accountId);
 
         Path profileDir = profileDirFor(accountId);

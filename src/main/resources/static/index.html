@@ -2439,19 +2439,10 @@
     }
     async function checkDesktopEnvironment() {
       const warn = document.getElementById('desktopWarnBox');
-      warn.style.display = 'none';
-      warn.innerHTML = '';
-      try {
-        const res = await fetch('/api/accounts/environment');
-        if (!res.ok) return;
-        const env = await res.json();
-        if (env.isWindows && !env.interactiveDesktop) {
-          warn.style.display = 'block';
-          warn.innerHTML =
-            `<b>Cảnh báo Desktop ẩn (${esc(env.desktopName)}):</b> Server Java hiện đang chạy trong môi trường nền không thuộc Desktop chính nên Windows không thể hiện cửa sổ đăng nhập Edge.<br>` +
-            `👉 Hãy chạy <code>Chay_CineMac_Java_Web.bat</code> trực tiếp trên Desktop (hoặc mở <code>Mo_Login_Gmail_Acc1.bat</code> / <code>Mo_Login_Gmail_Acc2.bat</code> để đăng nhập rồi quay lại bấm <b>2. Xác Nhận &amp; Chuyển Chạy Ngầm</b>).`;
-        }
-      } catch (_) {}
+      if (warn) {
+        warn.style.display = 'none';
+        warn.innerHTML = '';
+      }
     }
     async function loadAccounts() {
       try {
