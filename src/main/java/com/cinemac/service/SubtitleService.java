@@ -164,6 +164,7 @@ public class SubtitleService {
         for (SubtitleSegment o : ocr) {
             if (o == null || o.getChu() == null) continue;
             String raw = o.getChu().trim();
+            if (raw.contains("未经许可") || raw.contains("不得翻唱") || raw.contains("翻唱或使用")) continue;
             String on = normalizeForCompare(raw);
             double dur = o.getKt() - o.getBd();
             if (on.length() < 2 || dur < 0.55) continue;
@@ -172,20 +173,23 @@ public class SubtitleService {
             double overlap = 0;
             boolean similar = false;
             SubtitleSegment matchedWhisper = null;
+            double bestDist = Double.MAX_VALUE;
             for (SubtitleSegment w : base) {
                 double ov = Math.max(0, Math.min(w.getKt(), o.getKt()) - Math.max(w.getBd(), o.getBd()));
                 overlap += ov;
                 String wn = normalizeForCompare(w.getChu());
                 boolean textMatch = !wn.isEmpty() && (wn.equals(on) || (on.length() >= 3 && (wn.contains(on) || on.contains(wn))));
-                if (textMatch && (ov > 0 || Math.abs(w.getBd() - o.getBd()) <= 4.0)) {
+                double dist = Math.abs(w.getBd() - o.getBd());
+                if (textMatch && (ov > 0 || dist <= 14.0) && dist < bestDist) {
                     similar = true;
                     matchedWhisper = w;
+                    bestDist = dist;
                 }
             }
             if (matchedWhisper != null) {
                 double wDur = matchedWhisper.getKt() - matchedWhisper.getBd();
-                // Nếu Whisper kéo dài câu bất thường (> 1.5x thời lượng chữ cứng trên màn hình), khóa lại theo mốc OCR chuẩn
-                if (wDur > dur * 1.5 && wDur - dur > 1.0 && Math.abs(matchedWhisper.getBd() - o.getBd()) <= 8.0) {
+                // Nếu Whisper bị lệch mốc (> 2.5s) hoặc kéo dài câu bất thường so với chữ cứng trên màn hình, khóa theo mốc OCR chuẩn
+                if (bestDist > 2.5 || (wDur > dur * 1.5 && wDur - dur > 1.0)) {
                     matchedWhisper.setBd(o.getBd());
                     matchedWhisper.setKt(o.getKt());
                 }
@@ -199,8 +203,16 @@ public class SubtitleService {
             SubtitleSegment cur = result.get(i);
             if (i + 1 < result.size()) {
                 SubtitleSegment next = result.get(i + 1);
-                if (cur.getKt() > next.getBd() && next.getBd() - cur.getBd() >= 0.3) {
-                    cur.setKt(next.getBd());
+                if (cur.getKt() > next.getBd()) {
+                    if (next.getBd() - cur.getBd() >= 0.35) {
+                        cur.setKt(next.getBd());
+                    } else {
+                        cur.setKt(Math.max(cur.getBd() + 0.35, Math.min(cur.getKt(), next.getBd() + 0.35)));
+                        next.setBd(cur.getKt());
+                        if (next.getKt() <= next.getBd()) {
+                            next.setKt(next.getBd() + 0.35);
+                        }
+                    }
                 }
             }
             cur.setIndex(i + 1);

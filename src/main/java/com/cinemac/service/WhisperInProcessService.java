@@ -54,7 +54,8 @@ public class WhisperInProcessService {
             "请订阅", "由amara", "字幕制作", "索兰娅", "字幕by", "黑派出现剧场",
             "yoyo television", "television series exclusive",
             "字幕志愿者", "李宗盛", "杨栋梁", "优优独播", "感谢收看", "感谢观看", "中文字幕", "《沙发》",
-            "请使用简体中文", "加上标点符号", "普通话电影对白", "作词统话"
+            "请使用简体中文", "加上标点符号", "普通话电影对白", "作词统话",
+            "未经许可", "不得翻唱", "翻唱或使用"
     );
 
     private final CineMacProperties props;
@@ -581,6 +582,15 @@ public class WhisperInProcessService {
         for (String phrase : HALLUCINATION_PHRASES) {
             if (lower.contains(phrase)) return true;
         }
+        // Filter Whisper single-syllable stutter loops (e.g. "诶 诶 诶 诶 诶 诶")
+        String[] tokens = lower.split("[\\s,，。！？!?.、]+");
+        if (tokens.length >= 4) {
+            Set<String> uniq = new HashSet<>();
+            for (String tk : tokens) {
+                if (!tk.isEmpty()) uniq.add(tk);
+            }
+            if (uniq.size() <= 1) return true;
+        }
         return false;
     }
 
@@ -627,7 +637,7 @@ public class WhisperInProcessService {
         int firstActive;
         int lastActive;
         if (islands.size() > 1 && overLong) {
-            int[] best = pickStrongestIsland(islands, frameRms);
+            int[] best = pickStrongestIsland(islands, frameRms, expectedMaxDur, frameSec);
             firstActive = best[0];
             lastActive = best[1];
         } else {
@@ -641,7 +651,7 @@ public class WhisperInProcessService {
             List<int[]> strictIslands = collectIslands(frameRms, firstActive, lastActive, strictThold);
             if (!strictIslands.isEmpty()) {
                 int[] bestStrict = strictIslands.size() > 1
-                        ? pickStrongestIsland(strictIslands, frameRms)
+                        ? pickStrongestIsland(strictIslands, frameRms, expectedMaxDur, frameSec)
                         : strictIslands.get(0);
                 firstActive = bestStrict[0];
                 lastActive = bestStrict[1];
@@ -705,16 +715,21 @@ public class WhisperInProcessService {
         return islands;
     }
 
-    private static int[] pickStrongestIsland(List<int[]> islands, double[] frameRms) {
+    private static int[] pickStrongestIsland(List<int[]> islands, double[] frameRms,
+                                             double expectedMaxDur, double frameSec) {
         int[] best = islands.get(0);
-        double bestEnergy = -1.0;
+        double bestScore = -1.0;
+        int capFrames = Math.max(1, (int) Math.round(expectedMaxDur / frameSec));
         for (int[] isl : islands) {
             double energy = 0.0;
             for (int f = isl[0]; f <= isl[1]; f++) {
                 energy += frameRms[f] * frameRms[f];
             }
-            if (energy > bestEnergy) {
-                bestEnergy = energy;
+            int len = Math.max(1, isl[1] - isl[0] + 1);
+            double meanPower = energy / len;
+            double score = meanPower * Math.min(len, capFrames);
+            if (score > bestScore) {
+                bestScore = score;
                 best = isl;
             }
         }
