@@ -171,12 +171,25 @@ public class SubtitleService {
 
             double overlap = 0;
             boolean similar = false;
+            SubtitleSegment matchedWhisper = null;
             for (SubtitleSegment w : base) {
-                overlap += Math.max(0, Math.min(w.getKt(), o.getKt()) - Math.max(w.getBd(), o.getBd()));
-                if (!similar && Math.abs(w.getBd() - o.getBd()) <= 3.0) {
-                    String wn = normalizeForCompare(w.getChu());
-                    if (!wn.isEmpty() && (wn.contains(on) || on.contains(wn))) similar = true;
+                double ov = Math.max(0, Math.min(w.getKt(), o.getKt()) - Math.max(w.getBd(), o.getBd()));
+                overlap += ov;
+                String wn = normalizeForCompare(w.getChu());
+                boolean textMatch = !wn.isEmpty() && (wn.equals(on) || (on.length() >= 3 && (wn.contains(on) || on.contains(wn))));
+                if (textMatch && (ov > 0 || Math.abs(w.getBd() - o.getBd()) <= 4.0)) {
+                    similar = true;
+                    matchedWhisper = w;
                 }
+            }
+            if (matchedWhisper != null) {
+                double wDur = matchedWhisper.getKt() - matchedWhisper.getBd();
+                // Nếu Whisper kéo dài câu bất thường (> 1.5x thời lượng chữ cứng trên màn hình), khóa lại theo mốc OCR chuẩn
+                if (wDur > dur * 1.5 && wDur - dur > 1.0 && Math.abs(matchedWhisper.getBd() - o.getBd()) <= 8.0) {
+                    matchedWhisper.setBd(o.getBd());
+                    matchedWhisper.setKt(o.getKt());
+                }
+                continue;
             }
             if (similar || overlap / dur >= 0.4) continue;
             result.add(new SubtitleSegment(0, o.getBd(), o.getKt(), raw));

@@ -619,11 +619,74 @@ public class WhisperInProcessService {
                 ? Math.max(adaptiveThold * 1.15, segPeak * 0.25)
                 : Math.max(adaptiveThold, segPeak * 0.20);
 
+        List<int[]> islands = collectIslands(frameRms, startF, endF, localThold);
+        if (islands.isEmpty()) {
+            return new double[]{bd, Math.max(bd + 0.45, kt)};
+        }
+
+        int firstActive;
+        int lastActive;
+        if (islands.size() > 1 && overLong) {
+            int[] best = pickStrongestIsland(islands, frameRms);
+            firstActive = best[0];
+            lastActive = best[1];
+        } else {
+            firstActive = islands.get(0)[0];
+            lastActive = islands.get(islands.size() - 1)[1];
+        }
+
+        // If loud BGM kept the span much longer than the spoken text, raise threshold to isolate speech peaks
+        if (overLong && ((lastActive - firstActive + 1) * frameSec) > expectedMaxDur * 1.45) {
+            double strictThold = Math.max(localThold, segPeak * 0.38);
+            List<int[]> strictIslands = collectIslands(frameRms, firstActive, lastActive, strictThold);
+            if (!strictIslands.isEmpty()) {
+                int[] bestStrict = strictIslands.size() > 1
+                        ? pickStrongestIsland(strictIslands, frameRms)
+                        : strictIslands.get(0);
+                firstActive = bestStrict[0];
+                lastActive = bestStrict[1];
+            }
+            if (((lastActive - firstActive + 1) * frameSec) > expectedMaxDur * 1.45) {
+                int winFrames = Math.max(1, (int) Math.round(expectedMaxDur / frameSec));
+                int span = lastActive - firstActive + 1;
+                if (winFrames < span) {
+                    double curSum = 0.0;
+                    for (int f = firstActive; f < firstActive + winFrames; f++) {
+                        curSum += frameRms[f] * frameRms[f];
+                    }
+                    double bestSum = curSum;
+                    int bestStart = firstActive;
+                    for (int f = firstActive + 1; f + winFrames - 1 <= lastActive; f++) {
+                        curSum += (frameRms[f + winFrames - 1] * frameRms[f + winFrames - 1])
+                                - (frameRms[f - 1] * frameRms[f - 1]);
+                        if (curSum > bestSum) {
+                            bestSum = curSum;
+                            bestStart = f;
+                        }
+                    }
+                    firstActive = bestStart;
+                    lastActive = bestStart + winFrames - 1;
+                }
+            }
+        }
+
+        double newBd = Math.max(bd, (firstActive * frameSec) - 0.12);
+        double newKt = Math.min(kt, ((lastActive + 1) * frameSec) + 0.15);
+        if (newKt - newBd < 0.45) {
+            newKt = Math.min(kt, newBd + 0.45);
+            if (newKt - newBd < 0.45) {
+                newBd = Math.max(bd, newKt - 0.45);
+            }
+        }
+        return new double[]{newBd, newKt};
+    }
+
+    private static List<int[]> collectIslands(double[] frameRms, int startF, int endF, double thold) {
         List<int[]> islands = new ArrayList<>();
         int curStart = -1;
         int curEnd = -1;
         for (int f = startF; f <= endF; f++) {
-            if (frameRms[f] >= localThold) {
+            if (frameRms[f] >= thold) {
                 if (curStart < 0) {
                     curStart = f;
                     curEnd = f;
@@ -639,41 +702,23 @@ public class WhisperInProcessService {
         if (curStart >= 0) {
             islands.add(new int[]{curStart, curEnd});
         }
-        if (islands.isEmpty()) {
-            return new double[]{bd, Math.max(bd + 0.45, kt)};
-        }
+        return islands;
+    }
 
-        int firstActive;
-        int lastActive;
-        if (islands.size() > 1 && overLong) {
-            int[] best = islands.get(0);
-            double bestEnergy = -1.0;
-            for (int[] isl : islands) {
-                double energy = 0.0;
-                for (int f = isl[0]; f <= isl[1]; f++) {
-                    energy += frameRms[f] * frameRms[f];
-                }
-                if (energy > bestEnergy) {
-                    bestEnergy = energy;
-                    best = isl;
-                }
+    private static int[] pickStrongestIsland(List<int[]> islands, double[] frameRms) {
+        int[] best = islands.get(0);
+        double bestEnergy = -1.0;
+        for (int[] isl : islands) {
+            double energy = 0.0;
+            for (int f = isl[0]; f <= isl[1]; f++) {
+                energy += frameRms[f] * frameRms[f];
             }
-            firstActive = best[0];
-            lastActive = best[1];
-        } else {
-            firstActive = islands.get(0)[0];
-            lastActive = islands.get(islands.size() - 1)[1];
-        }
-
-        double newBd = Math.max(bd, (firstActive * frameSec) - 0.12);
-        double newKt = Math.min(kt, ((lastActive + 1) * frameSec) + 0.15);
-        if (newKt - newBd < 0.45) {
-            newKt = Math.min(kt, newBd + 0.45);
-            if (newKt - newBd < 0.45) {
-                newBd = Math.max(bd, newKt - 0.45);
+            if (energy > bestEnergy) {
+                bestEnergy = energy;
+                best = isl;
             }
         }
-        return new double[]{newBd, newKt};
+        return best;
     }
 
     private static double estimateMaxSpeechSeconds(String text) {
