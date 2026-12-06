@@ -390,48 +390,82 @@
         </div>
       </div>
 
-      <!-- STAGE QUICK-BAR (STYLE + VOICE + PRESETS) -->
-      <div class="quick-bar">
-        <label style="display:inline-flex;align-items:center;gap:4px;"><input type="checkbox" id="qBurnSub" checked onchange="syncQuickSubToMain()" /> Sub:</label>
-        <button class="chip" onclick="applySubColorPreset('#FFFFFF','#000000',false)">Trắng</button>
-        <button class="chip" style="color:#fde047" onclick="applySubColorPreset('#FDE047','#000000',false)">Vàng</button>
-        <button class="chip" style="color:#22d3ee" onclick="applySubColorPreset('#22D3EE','#000000',false)">Cyan</button>
-        <button class="chip" onclick="applySubColorPreset('#FFFFFF','#000000',true)">Hộp Đen</button>
-        <button id="qBlurToggleBtn" class="chip" onclick="toggleBlurEnabled()">+ Khung Mờ</button>
-        <button id="qAntiCopyBtn" class="chip" onclick="toggleQuickAntiCopy()">🛡 Bộ lách: Đang Tắt</button>
-        <span>Cỡ:</span><input type="number" id="qFontSize" value="52" min="12" max="120" style="width:54px" onchange="syncQuickSubToMain()" />
-        <span>Y%:</span><input type="range" id="qPosY" min="10" max="98" value="88" style="width:65px" oninput="syncQuickSubToMain()" />
-        <select id="qVoiceId" style="width:170px" onchange="syncQuickVoiceToMain()"></select>
-        <input type="number" id="qVoiceSpeed" value="1.0" step="0.05" min="0.5" max="2.0" style="width:58px" onchange="syncQuickVoiceToMain()" />
-        <input id="previewText" value="Xin chào, đây là giọng đọc CineMac Java Studio." style="width:185px" />
-        <button class="btn btn-sm" onclick="previewVoice()">🔊 Nghe Thử</button>
-        <audio id="previewAudio" controls style="height:26px;max-width:170px"></audio>
-        <span style="color:var(--muted)">Preset:</span>
-        <button class="chip" onclick="applyDubbingPreset('default_single')">1 Giọng</button>
-        <button class="chip" onclick="applyDubbingPreset('drama_dual')">Vi Kịch 2 Giọng</button>
-        <button class="chip" onclick="applyDubbingPreset('xianxia_multi')">Cổ Trang Đa Vai</button>
+      <!-- VIDEO TRIM / CUT BAR -->
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 10px;background:#0f1628;border-top:1px solid var(--border);flex-wrap:wrap;">
+        <div style="display:flex;align-items:center;gap:6px;">
+          <span class="chip" id="videoTrimBadge" style="background:#16203a;color:#cbd5e1;">Video gốc</span>
+          <span id="videoTrimRangeText" style="font-size:11px;color:var(--muted);"></span>
+        </div>
+        <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm" onclick="trimVideoHead()" title="Đặt điểm bắt đầu tại vị trí đang phát">⇤ Gọt đầu</button>
+          <button type="button" class="btn btn-sm" onclick="trimVideoTail()" title="Đặt điểm kết thúc tại vị trí đang phát">Gọt đuôi ⇥</button>
+          <button type="button" class="btn btn-sm" onclick="cutVideoSegmentPrompt()" title="Cắt bỏ 1 đoạn theo giây">✂ Bỏ đoạn</button>
+          <button type="button" class="btn btn-sm" id="btnCutGambling" onclick="toggleGamblingCut()" style="border-color:#2563eb;color:#93c5fd;">🛡 Cắt Cờ Bạc</button>
+          <button type="button" class="btn btn-sm" onclick="suggestVideoCut()" style="color:#fbbf24;">⚡ Gợi ý cắt</button>
+          <button type="button" class="btn btn-sm" id="btnUndoTrim" onclick="undoVideoTrim()">↩ Hoàn tác cắt (0)</button>
+        </div>
+      </div>
+
+      <!-- STAGE QUICK-BAR (2 ROWS MATCHING v2.9.7) -->
+      <div class="quick-bar" style="flex-direction:column;align-items:stretch;gap:6px;">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <label style="display:inline-flex;align-items:center;gap:4px;"><input type="checkbox" id="qBurnSub" checked onchange="syncQuickSubToMain()" /> Chữ:</label>
+          <button type="button" class="chip" style="width:20px;height:20px;padding:0;border-radius:4px;background:#ffffff;border:2px solid #94a3b8;" onclick="applySubColorPreset('#FFFFFF','#000000',false)" title="Trắng viền đen"></button>
+          <button type="button" class="chip" style="width:20px;height:20px;padding:0;border-radius:50%;background:#ffd400;border:2px solid #000;" onclick="applySubColorPreset('#FFD400','#000000',false)" title="Vàng điện ảnh"></button>
+          <button type="button" class="chip" style="width:20px;height:20px;padding:0;border-radius:50%;background:#55c8ff;border:2px solid #00205b;" onclick="applySubColorPreset('#55C8FF','#00205B',false)" title="Xanh Cyan"></button>
+          <button type="button" class="chip" style="width:20px;height:20px;padding:0;border-radius:50%;background:#111827;border:2px solid #eab308;" onclick="applySubColorPreset('#FFFFFF','#000000',true)" title="Hộp nền đen"></button>
+          <span>Cỡ:</span><input type="number" id="qFontSize" value="52" min="18" max="110" style="width:52px" onchange="syncQuickSubToMain()" />
+          <span>Vị trí Y:</span><input type="range" id="qPosY" min="10" max="96" value="88" style="width:70px" oninput="syncQuickSubToMain()" />
+          <span id="qPosYLabel" style="font-size:11px;color:var(--muted);min-width:30px;">88%</span>
+          <select id="qVoiceId" style="flex:1;min-width:170px;" onchange="syncQuickVoiceToMain()"></select>
+          <button type="button" class="btn btn-sm" onclick="openAiVoiceModal()">🤖 AI Chọn Giọng</button>
+          <span>Tốc:</span><input type="number" id="qVoiceSpeed" value="1.00" step="0.02" min="0.7" max="1.6" style="width:58px" onchange="syncQuickVoiceToMain()" /><span>x</span>
+          <input id="previewText" value="Xin chào, đây là giọng đọc CineMac." style="display:none" />
+          <button type="button" class="btn btn-sm btn-primary" onclick="previewVoice()">🔊 Nghe Thử</button>
+          <audio id="previewAudio" controls style="height:24px;max-width:140px;display:none;"></audio>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <button type="button" id="qStatusPillBtn" class="chip" onclick="switchRightTabByKey('source')" title="Bấm để mở tab Nguồn Video">🖥 Full HD 1080p · 30fps · Âm gốc 20%</button>
+            <button type="button" id="qAntiCopyBtn" class="chip" onclick="toggleQuickAntiCopy()">🛡 Bộ lách: Đang Tắt (Bấm để Bật 6 Lớp)</button>
+            <button type="button" class="chip" onclick="switchRightTabByKey('blur')">⚙ Chi tiết Lách &amp; Logo</button>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="chip" style="border-color:#2563eb;color:#93c5fd;" onclick="enableCleanSubBox()">✨ + Xóa Logo Nét</button>
+            <button type="button" id="qBlurToggleBtn" class="chip" onclick="toggleBlurEnabled()">+ Khung Mờ</button>
+            <button type="button" class="btn btn-sm btn-primary" onclick="saveSettings()">💾 Lưu Cấu Hình</button>
+          </div>
+        </div>
       </div>
 
       <!-- BATCH QUEUE -->
-      <div class="queue-section">
+      <div class="queue-section" id="queueSectionBox">
         <div class="queue-header">
-          <span>DANH SÁCH TẬP PHIM XỬ LÝ LỒNG TIẾNG</span>
-          <div style="display:flex;align-items:center;gap:8px;">
-            <button class="btn btn-sm" onclick="scanLocalVideos()">Quét du_lieu/phim</button>
-            <button class="btn btn-sm btn-red" onclick="clearAllJobs()" title="Xóa toàn bộ danh sách hàng đợi">🧹 Xóa hết</button>
-            <span id="jobCount" style="color:var(--muted)">0 video</span>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <span>DANH SÁCH TẬP PHIM XỬ LÝ LỒNG TIẾNG</span>
+            <label style="font-size:11px;font-weight:500;color:var(--text);display:inline-flex;align-items:center;gap:4px;"><input type="checkbox" id="mergeQueueVideos" /> Ghép thành 1 video</label>
+            <label style="font-size:11px;font-weight:500;color:var(--text);display:inline-flex;align-items:center;gap:4px;"><input type="checkbox" id="onlyExportAntiCopy" /> Chỉ Xuất &amp; Chống Quét</label>
           </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span id="jobCount" style="color:var(--muted)">Tổng: 0 video</span>
+            <span id="queueTotalProgress" class="chip" style="padding:2px 8px;">0%</span>
+            <button type="button" class="btn btn-sm" onclick="toggleExpandQueueTable()">⤢ Mở rộng bảng</button>
+          </div>
+        </div>
+        <div style="padding:4px 10px;background:rgba(245,158,11,0.10);border-bottom:1px solid var(--border);font-size:11px;color:#fbbf24;">
+          🔒 Khung Làm Mờ &amp; Phụ Đề đã khóa tỷ lệ 1:1 theo khung hình gốc — Bấm «Tự Động 1 Chạm» giữ nguyên 100% không nhảy lệch!
         </div>
         <div class="queue-table-wrap">
           <table>
             <thead>
               <tr>
-                <th>ID</th>
+                <th style="width:28px"><input type="checkbox" id="queueSelectAllCb" onchange="toggleSelectAllQueue(this.checked)" /></th>
                 <th>Tên Video / Nguồn</th>
-                <th>Số câu Sub</th>
-                <th>Tiến độ</th>
-                <th>Trạng thái</th>
-                <th>Tải về / Thao tác</th>
+                <th>Phụ đề &amp; Cắt gọt</th>
+                <th>Chế độ dịch</th>
+                <th>Giọng AI &amp; Tốc độ</th>
+                <th style="width:110px">Trạng Thái</th>
+                <th style="width:150px">Thao Tác</th>
               </tr>
             </thead>
             <tbody id="jobsTableBody"></tbody>
@@ -463,6 +497,11 @@
             <div class="row">
               <button class="btn btn-green" style="flex:1" onclick="uploadSelectedFiles()">Tải Lên Hàng Đợi</button>
               <button class="btn" onclick="scanLocalVideos()">Quét du_lieu/phim</button>
+              <button class="btn" onclick="switchAppWorkspace('repo')">🔥 Kho Phim</button>
+            </div>
+            <div class="row" style="gap:5px;">
+              <input id="studioLinkInput" placeholder="Dán link YouTube, Bilibili, Douyin, Hồng Quả..." style="flex:1" onkeydown="if(event.key==='Enter') studioImportLink()" />
+              <button type="button" class="btn btn-sm btn-primary" onclick="studioImportLink()">Nạp Link</button>
             </div>
             <div id="selectedFileLabel" style="font-size:11px;color:var(--muted)">Chưa chọn file</div>
           </div>
@@ -517,16 +556,31 @@
           </div>
 
           <div class="section-box">
-            <div class="section-title">Độ Phân Giải Xuất MP4</div>
+            <div class="section-title">Khung Hình Xuất, FPS &amp; Zoom</div>
             <div class="row">
               <label>Khung hình xuất</label>
-              <select id="outputPreset" style="width:200px">
-                <option value="original">Giữ nguyên độ phân giải gốc</option>
-                <option value="1080p">Full HD 1080p</option>
-                <option value="720p">HD 720p</option>
-                <option value="portrait_9_16">Dọc 9:16 (1080x1920 Shorts/TikTok)</option>
+              <select id="outputPreset" style="width:210px">
+                <option value="original">1 - Tỷ lệ gốc (Giữ nguyên)</option>
+                <option value="1080p">2 - Ngang Full HD 1920×1080</option>
+                <option value="2k">3 - Ngang 2K QHD 2560×1440</option>
+                <option value="4k">4 - Ngang 4K UHD 3840×2160</option>
+                <option value="720p">5 - HD 720p</option>
+                <option value="portrait_9_16">6 - Dọc Full HD 1080×1920 (9:16)</option>
               </select>
             </div>
+            <div class="row" style="gap:6px;">
+              <label>FPS:</label>
+              <select id="outputFps" style="width:88px">
+                <option value="0">Gốc</option>
+                <option value="24">24</option>
+                <option value="25">25</option>
+                <option value="30">30</option>
+                <option value="60">60</option>
+              </select>
+              <label>Zoom (%):</label>
+              <input type="number" id="zoomPercent" value="100" min="100" max="150" style="width:68px" />
+            </div>
+            <label><input type="checkbox" id="loopVideoIfShort" /> Tự lặp hình ảnh video nếu giọng đọc dài hơn thời lượng gốc</label>
           </div>
         </div>
 
@@ -559,6 +613,7 @@
               </select>
             </div>
             <label><input type="checkbox" id="vadEnabled" checked /> Lọc khoảng lặng VAD (chống bịa chữ ở nhạc nền)</label>
+            <label><input type="checkbox" id="skipAiTranslate" /> ⚡ Không dịch AI · Đọc thẳng phụ đề gốc / .SRT sẵn (100% Offline)</label>
           </div>
 
           <div class="section-box">
@@ -630,6 +685,12 @@
                 <option value="horror">16. Kinh dị Tâm linh / Dân gian</option>
                 <option value="comedy">17. Hài hước &amp; Giải trí</option>
                 <option value="food">18. Ẩm thực &amp; Nấu ăn</option>
+                <option value="discovery">19. Khám phá &amp; Giải mã</option>
+                <option value="podcast">20. Podcast 2 Host</option>
+                <option value="revenge_short">21. Vi kịch Báo thù / Vả mặt</option>
+                <option value="donghua_slice">22. Hoạt hình Đời thường</option>
+                <option value="survival_craft">23. Sinh tồn &amp; Chế tạo</option>
+                <option value="wildlife">24. Động vật &amp; Hoang dã</option>
               </select>
             </div>
             <div class="row">
@@ -671,28 +732,80 @@
           </div>
 
           <div class="section-box">
-            <div class="section-title">Subtitle Studio (Đốt Sub Lên Video)</div>
-            <label><input type="checkbox" id="burnSubtitles" checked onchange="syncMainSubToQuick()" /> Bật đốt phụ đề sắc nét</label>
+            <div class="section-title">Subtitle Studio (Kiểu chữ, 16 Preset &amp; Đốt Sub)</div>
+            <label><input type="checkbox" id="burnSubtitles" checked onchange="syncMainSubToQuick()" /> Bật đốt phụ đề sắc nét lên Video</label>
+            <div class="row">
+              <label>Hiệu ứng</label>
+              <select id="subAnimation" style="width:190px">
+                <option value="none">Tĩnh chuẩn</option>
+                <option value="pop">Pop Nảy chữ</option>
+                <option value="fade">Fade Mờ dần</option>
+                <option value="slide">Slide Trượt lên</option>
+                <option value="karaoke">Karaoke Đổi màu</option>
+              </select>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(8,1fr);gap:4px;">
+              <button type="button" class="btn btn-sm" style="background:#111;color:#fff;border-color:#444;padding:3px 0" onclick="applySubPreset('#ffffff','#000000',false,'#000000')" title="Trắng viền đen">Aa</button>
+              <button type="button" class="btn btn-sm" style="background:#111;color:#fff;border-color:#666;padding:3px 0" onclick="applySubPreset('#ffffff','#444444',false,'#000000')" title="Trắng viền xám">Aa</button>
+              <button type="button" class="btn btn-sm" style="background:#111;color:#ffd400;border-color:#444;padding:3px 0" onclick="applySubPreset('#ffd400','#000000',false,'#000000')" title="Vàng điện ảnh">Aa</button>
+              <button type="button" class="btn btn-sm" style="background:#111;color:#ff5a5a;border-color:#fff;padding:3px 0" onclick="applySubPreset('#ff5a5a','#ffffff',false,'#000000')" title="Đỏ viền trắng">Aa</button>
+              <button type="button" class="btn btn-sm" style="background:#111;color:#ff9b3d;border-color:#444;padding:3px 0" onclick="applySubPreset('#ff9b3d','#000000',false,'#000000')" title="Cam viền đen">Aa</button>
+              <button type="button" class="btn btn-sm" style="background:#00205b;color:#55c8ff;border-color:#1e3a8a;padding:3px 0" onclick="applySubPreset('#55c8ff','#00205b',false,'#000000')" title="Cyan">Aa</button>
+              <button type="button" class="btn btn-sm" style="background:#111;color:#3ddc84;border-color:#444;padding:3px 0" onclick="applySubPreset('#3ddc84','#000000',false,'#000000')" title="Xanh lá">Aa</button>
+              <button type="button" class="btn btn-sm" style="background:#3b0030;color:#ff7ac8;border-color:#701a75;padding:3px 0" onclick="applySubPreset('#ff7ac8','#3b0030',false,'#000000')" title="Hồng">Aa</button>
+              <button type="button" class="btn btn-sm" style="background:#000;color:#fff;padding:3px 0" onclick="applySubPreset('#ffffff','#000000',true,'#000000')" title="Hộp đen chữ trắng">Aa</button>
+              <button type="button" class="btn btn-sm" style="background:#ffd400;color:#000;padding:3px 0" onclick="applySubPreset('#000000','#ffd400',true,'#ffd400')" title="Hộp vàng chữ đen">Aa</button>
+              <button type="button" class="btn btn-sm" style="background:#7c3aed;color:#fff;padding:3px 0" onclick="applySubPreset('#ffffff','#7c3aed',true,'#7c3aed')" title="Hộp tím">Aa</button>
+              <button type="button" class="btn btn-sm" style="background:#fff;color:#000;padding:3px 0" onclick="applySubPreset('#000000','#ffffff',true,'#ffffff')" title="Hộp trắng chữ đen">Aa</button>
+              <button type="button" class="btn btn-sm" style="background:#1d4ed8;color:#fff;padding:3px 0" onclick="applySubPreset('#ffffff','#1d4ed8',true,'#1d4ed8')" title="Hộp xanh dương">Aa</button>
+              <button type="button" class="btn btn-sm" style="background:#06243a;color:#7fe7ff;padding:3px 0" onclick="applySubPreset('#7fe7ff','#06243a',true,'#06243a')" title="Hộp xanh đậm">Aa</button>
+              <button type="button" class="btn btn-sm" style="background:#2a0e00;color:#ffb347;padding:3px 0" onclick="applySubPreset('#ffb347','#2a0e00',true,'#2a0e00')" title="Hộp nâu hổ phách">Aa</button>
+              <button type="button" class="btn btn-sm" style="background:#2a0030;color:#ff8ad8;padding:3px 0" onclick="applySubPreset('#ff8ad8','#2a0030',true,'#2a0030')" title="Hộp tím hồng">Aa</button>
+            </div>
             <div class="row">
               <label>Font chữ</label>
-              <input id="fontName" value="Arial" style="width:140px" />
+              <select id="fontName" style="width:155px">
+                <option value="Arial">Arial</option>
+                <option value="Segoe UI">Segoe UI</option>
+                <option value="Tahoma">Tahoma</option>
+                <option value="Verdana">Verdana</option>
+                <option value="Anton">Anton</option>
+                <option value="Bangers">Bangers</option>
+                <option value="Nirmala">Nirmala</option>
+                <option value="NotoSansArabic">NotoSansArabic</option>
+                <option value="NotoSansThai">NotoSansThai</option>
+                <option value="SFUF">SFUF</option>
+                <option value="Impact">Impact</option>
+              </select>
+            </div>
+            <div class="row" style="gap:6px;">
+              <label>Cỡ / Tỷ lệ% / Y%</label>
+              <input type="number" id="fontSize" value="52" min="18" max="110" style="width:52px" onchange="syncMainSubToQuick()" />
+              <input type="number" id="subScale" value="100" min="50" max="200" style="width:54px" title="Tỷ lệ chữ (%)" />
+              <input type="number" id="posY" value="88" min="10" max="98" style="width:52px" onchange="syncMainSubToQuick()" />
             </div>
             <div class="row">
-              <label>Cỡ chữ / Vị trí Y%</label>
-              <div style="display:flex;gap:6px;width:160px;">
-                <input type="number" id="fontSize" value="52" min="12" max="120" onchange="syncMainSubToQuick()" />
-                <input type="number" id="posY" value="88" min="10" max="98" onchange="syncMainSubToQuick()" />
-              </div>
-            </div>
-            <div class="row">
-              <label>Màu chữ / Viền / Độ dày</label>
+              <label>Màu chữ / Viền / Dày</label>
               <div style="display:flex;gap:6px;align-items:center;">
-                <input type="color" id="subTextColor" value="#ffffff" />
-                <input type="color" id="subOutlineColor" value="#000000" />
-                <input type="number" id="subOutlineWidth" value="2" min="0" max="8" style="width:52px" />
+                <input type="color" id="subTextColor" value="#ffffff" onchange="syncMainSubToQuick()" />
+                <input type="color" id="subOutlineColor" value="#000000" onchange="syncMainSubToQuick()" />
+                <input type="number" id="subOutlineWidth" value="2" min="0" max="8" style="width:50px" />
               </div>
             </div>
-            <label><input type="checkbox" id="subBgBox" /> Bật hộp nền đen mờ dưới phụ đề</label>
+            <div class="row" style="gap:6px;">
+              <label style="display:inline-flex;align-items:center;gap:4px;"><input type="checkbox" id="subBgBox" onchange="syncMainSubToQuick()" /> Hộp nền</label>
+              <input type="color" id="subBgColor" value="#000000" />
+              <label>Đặc(%):</label>
+              <input type="number" id="subBgOpacity" value="78" min="10" max="100" style="width:54px" />
+            </div>
+            <div class="row" style="gap:6px;">
+              <label style="display:inline-flex;align-items:center;gap:4px;"><input type="checkbox" id="subGlowEnabled" /> Phát sáng</label>
+              <input type="color" id="subGlowColor" value="#38bdf8" />
+              <input type="number" id="subGlowRadius" value="25" min="5" max="80" style="width:52px" title="Độ tỏa" />
+              <label>Trễ(s):</label>
+              <input type="number" id="subDelaySec" value="0" min="-1" max="2" step="0.05" style="width:54px" />
+            </div>
+            <label><input type="checkbox" id="autoAlignSubAndBlur" onchange="if(this.checked) autoAlignBlurAndSub()" /> Tự đặt Làm mờ &amp; Phụ đề đè khít vị trí chữ gốc</label>
             <label><input type="checkbox" id="keepRoleTagInSrt" /> Giữ thẻ [NV: Tên] khi tải tệp .SRT rời</label>
           </div>
         </div>
@@ -711,6 +824,8 @@
                 <option value="auto_smart">4 - 🤖 AI tự chọn giọng hợp chủ đề</option>
               </select>
             </div>
+            <label><input type="checkbox" id="smoothGenderPronouns" checked /> Tự làm mượt đại từ xưng hô lệch giới khi đọc 1 giọng</label>
+            <button type="button" class="btn btn-primary" style="justify-content:center;" onclick="openAiVoiceModal()">🤖 AI Tự Tìm Giọng Hợp Chủ Đề &amp; Nghe Thử</button>
             <div class="row">
               <label>Engine</label>
               <select id="voiceEngine" style="width:190px" onchange="onVoiceEngineChange()">
@@ -719,9 +834,24 @@
                 <option value="piper">Piper Local Offline (.onnx)</option>
               </select>
             </div>
-            <div class="row">
-              <input id="voiceSearchInput" placeholder="Lọc tên giọng..." oninput="populateVoiceDropdowns()" />
-              <select id="voiceGenderFilter" style="width:105px" onchange="populateVoiceDropdowns()">
+            <div class="row" id="piperParamsRow" style="display:none;gap:6px;">
+              <label>Piper Cảm xúc:</label>
+              <input type="number" id="piperNoiseScale" value="0.67" min="0.2" max="1.4" step="0.05" style="width:62px" />
+              <label>Độ ngân:</label>
+              <input type="number" id="piperNoiseW" value="0.80" min="0.2" max="1.4" step="0.05" style="width:62px" />
+            </div>
+            <div class="row" style="gap:5px;">
+              <input id="voiceSearchInput" placeholder="Lọc tên giọng..." style="flex:1" oninput="populateVoiceDropdowns()" />
+              <select id="voiceLangFilter" style="width:88px" onchange="populateVoiceDropdowns()">
+                <option value="">🌐 Tất cả</option>
+                <option value="vi" selected>🇻🇳 VI</option>
+                <option value="zh">🇨🇳 ZH</option>
+                <option value="en">🇺🇸 EN</option>
+                <option value="ja">🇯🇵 JA</option>
+                <option value="ko">🇰🇷 KO</option>
+                <option value="th">🇹🇭 TH</option>
+              </select>
+              <select id="voiceGenderFilter" style="width:82px" onchange="populateVoiceDropdowns()">
                 <option value="">Tất cả</option>
                 <option value="F">♀ Nữ</option>
                 <option value="M">♂ Nam</option>
@@ -780,7 +910,10 @@
         <div id="rtab-blur" style="display:none;flex-direction:column;gap:10px;">
           <div class="section-box">
             <div class="section-title">Che Mờ Phụ Đề Cũ (FFmpeg Blur / Delogo)</div>
-            <label><input type="checkbox" id="blurEnabled" /> Bật vùng che mờ phụ đề cũ</label>
+            <div class="row" style="gap:6px;">
+              <label style="display:inline-flex;align-items:center;gap:4px;"><input type="checkbox" id="blurEnabled" /> Bật vùng che mờ</label>
+              <button type="button" class="btn btn-sm" onclick="autoDetectSubRegion()">◎ Tự dò Sub</button>
+            </div>
             <div class="row">
               <label>Kiểu che</label>
               <select id="blurMode" style="width:190px">
@@ -788,6 +921,7 @@
                 <option value="delogo">Nội suy viền xóa chữ (Delogo)</option>
               </select>
             </div>
+            <div class="row"><label>Độ mờ (4–50)</label><input type="number" id="blurStrength" value="20" min="4" max="50" style="width:80px" /></div>
             <div class="row"><label>X (%)</label><input type="number" id="blurX" value="8" style="width:80px" /></div>
             <div class="row"><label>Y (%)</label><input type="number" id="blurY" value="82" style="width:80px" /></div>
             <div class="row"><label>W (%)</label><input type="number" id="blurW" value="84" style="width:80px" /></div>
@@ -822,6 +956,7 @@
                 <option value="vignette">Viền tối điện ảnh</option>
                 <option value="sharpen">Tăng độ sắc nét</option>
                 <option value="vintage">Màu phim cổ điển</option>
+                <option value="soft_blur">Mờ mịn điện ảnh</option>
               </select>
             </div>
             <div class="row" style="gap:6px;">
@@ -857,10 +992,12 @@
               <input id="framePath" placeholder="Khung viền .png đè toàn màn" style="flex:1" />
               <button type="button" class="btn btn-sm" onclick="document.getElementById('frameFileInput').click()">Duyệt Frame</button>
             </div>
-            <div class="row">
+            <div class="row" style="gap:5px;">
               <label style="display:inline-flex;align-items:center;gap:4px;"><input type="checkbox" id="staticTextEnabled" /> Text Tĩnh</label>
               <input id="staticText" placeholder="VD: Review Phim Hay Mỗi Ngày" style="flex:1" />
               <input type="color" id="staticTextColor" value="#ffffff" />
+              <input type="number" id="staticTextSize" value="34" min="16" max="80" style="width:48px" title="Cỡ chữ" />
+              <input type="number" id="staticTextY" value="92" min="2" max="96" style="width:48px" title="Vị trí Y%" />
             </div>
             <div class="row">
               <label style="display:inline-flex;align-items:center;gap:4px;"><input type="checkbox" id="watermarkEnabled" /> Watermark</label>
@@ -875,6 +1012,16 @@
             </div>
           </div>
         </div>
+      </div>
+
+      <div style="padding:8px 10px;border-top:1px solid var(--border);background:#0f1628;display:flex;align-items:center;gap:6px;flex-shrink:0;">
+        <span style="font-size:11px;color:var(--muted);white-space:nowrap;">Preset:</span>
+        <select id="rightPresetSelect" style="flex:1" onchange="applyDubbingPreset(this.value)">
+          <option value="default_single">Mặc định - Dịch Sub Thuyết Minh 1 Giọng</option>
+          <option value="drama_dual">Vi Kịch Đô Thị - Đối Thoại 2 Giọng Nam Nữ</option>
+          <option value="xianxia_multi">Cổ Trang Tiên Hiệp - Giữ Nhạc Nền Sạch</option>
+        </select>
+        <button type="button" class="btn btn-sm" onclick="applyDubbingPreset(document.getElementById('rightPresetSelect').value)" title="Áp dụng Preset">↺</button>
       </div>
     </div>
   </div>
@@ -1034,14 +1181,20 @@
   </div>
 
   <!-- FOOTER BAR -->
-  <div class="footer-bar">
-    <div class="log-line" id="statusLog">Sẵn sàng. Hãy chọn video hoặc mở Login AI Studio để đăng nhập Gmail.</div>
-    <div style="display:flex;gap:6px;">
-      <button class="btn btn-primary" onclick="runSelectedExtractTranslate()">1. Tách &amp; Dịch Sub</button>
-      <button class="btn" onclick="retryMissedSelected()">🔍 Bù Câu Sót</button>
-      <button class="btn btn-green" onclick="runSelectedExport()">2. Xuất Video</button>
-      <button class="btn btn-amber" onclick="runSelectedAuto()">TỰ ĐỘNG A → Z</button>
-      <button class="btn btn-red" onclick="cancelSelectedJob()">⏹ Dừng</button>
+  <div class="footer-bar" style="justify-content:space-between;gap:8px;">
+    <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
+      <button type="button" class="btn btn-sm" onclick="attachSrtToSelected()">📎 Gán .SRT</button>
+      <button type="button" class="btn btn-sm btn-red" onclick="deleteSelectedQueueJobs()">🗑 Xóa chọn</button>
+      <button type="button" class="btn btn-sm" onclick="clearAllJobs()">🧹 Xóa hết</button>
+      <button type="button" class="btn btn-sm" onclick="scanLocalVideos()">↻ Quét phim</button>
+    </div>
+    <div class="log-line" id="statusLog" style="flex:1;min-width:120px;text-align:center;">Sẵn sàng.</div>
+    <div style="display:flex;gap:5px;flex-shrink:0;">
+      <button type="button" class="btn btn-sm" onclick="retryMissedSelected()">🔍 Bù Câu Sót</button>
+      <button type="button" class="btn btn-primary" onclick="runSelectedExtractTranslate()">1. ▸ Tách &amp; Dịch Sub</button>
+      <button type="button" class="btn btn-green" onclick="runSelectedExport()">2. 🎬 Xuất Video</button>
+      <button type="button" class="btn btn-amber" onclick="runSelectedAuto()">🚀 TỰ ĐỘNG 1 CHẠM A→Z</button>
+      <button type="button" class="btn btn-red" onclick="cancelSelectedJob()">⏹ Dừng</button>
     </div>
   </div>
 
@@ -1059,6 +1212,45 @@
       <div id="desktopWarnBox" style="display:none;padding:8px 10px;border-radius:6px;background:rgba(245,158,11,0.14);border:1px solid #f59e0b;color:#fde68a;font-size:12px;line-height:1.45;"></div>
       <div id="accountErrorBox" style="display:none;padding:8px 10px;border-radius:6px;background:rgba(239,68,68,0.15);border:1px solid #ef4444;color:#fecaca;font-size:12px;"></div>
       <div id="accountsList" style="display:flex;flex-direction:column;gap:8px;"></div>
+    </div>
+  </div>
+
+  <!-- AI VOICE RECOMMENDER MODAL -->
+  <div class="modal-backdrop" id="aiVoiceModal">
+    <div class="modal" style="width:min(680px,94vw);">
+      <div class="row">
+        <h3>🤖 AI Tự Nhận Diện Chủ Đề &amp; Chọn Giọng Phù Hợp Nhất</h3>
+        <button class="btn" onclick="closeAiVoiceModal()">✕ Đóng</button>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:5px;" id="aiTopicChips">
+        <button type="button" class="btn btn-sm" onclick="selectAiTopic('review')">🎬 Review Phim Kịch Tính</button>
+        <button type="button" class="btn btn-sm" onclick="selectAiTopic('vlog')">🍜 Vlog Đời Sống</button>
+        <button type="button" class="btn btn-sm" onclick="selectAiTopic('funny')">😂 Funny / Meme</button>
+        <button type="button" class="btn btn-sm" onclick="selectAiTopic('news')">📰 Đọc Báo</button>
+        <button type="button" class="btn btn-sm" onclick="selectAiTopic('ceo')">🎭 Vi Kịch / Tổng Tài</button>
+        <button type="button" class="btn btn-sm" onclick="selectAiTopic('ancient')">⚔ Cổ Trang / Tiên Hiệp</button>
+        <button type="button" class="btn btn-sm" onclick="selectAiTopic('horror')">👻 Kinh Dị / Hình Sự</button>
+        <button type="button" class="btn btn-sm" onclick="selectAiTopic('donghua')">🐉 Hoạt Hình 3D</button>
+        <button type="button" class="btn btn-sm" onclick="selectAiTopic('survival')">🏕 Sinh Tồn / Khám Phá</button>
+      </div>
+      <div id="aiTopicSuggestBox" style="font-size:12px;color:#93c5fd;background:#0b1122;border:1px solid var(--border);border-radius:6px;padding:8px;">
+        Chọn một chủ đề ở trên để AI gợi ý giọng, tốc độ và chế độ đọc tối ưu.
+      </div>
+      <div class="row" style="gap:6px;">
+        <label style="white-space:nowrap;">Câu nghe thử:</label>
+        <input id="aiVoiceSampleText" value="Xin chào, đây là giọng đọc thử của CineMac AI Studio." style="flex:1" />
+        <button type="button" class="btn btn-primary" onclick="previewAiModalVoice()">🔊 Nghe Thử</button>
+      </div>
+      <div class="row" style="gap:6px;">
+        <label>Giọng chính:</label>
+        <select id="aiModalVoiceSelect" style="flex:1"></select>
+        <label>Tốc độ:</label>
+        <input type="number" id="aiModalSpeed" value="1.0" min="0.7" max="1.6" step="0.02" style="width:68px" />
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" class="btn" onclick="closeAiVoiceModal()">Đóng</button>
+        <button type="button" class="btn btn-green" onclick="confirmAiVoiceModal()">✔ Xác Nhận Dùng Giọng Này</button>
+      </div>
     </div>
   </div>
 
@@ -1109,6 +1301,140 @@
       document.getElementById('stage-transSub').style.display = name === 'transSub' ? 'flex' : 'none';
       document.getElementById('stage-roles').style.display = name === 'roles' ? 'flex' : 'none';
       document.getElementById('stage-liveLog').style.display = name === 'liveLog' ? 'flex' : 'none';
+    }
+
+    function switchRightTabByKey(key) {
+      const idxMap = { source: 0, sub: 1, voice: 2, blur: 3 };
+      const idx = idxMap[key] ?? 0;
+      const btns = document.querySelectorAll('.right-tabs .rtab');
+      if (btns[idx]) switchRightTab(key, btns[idx]);
+    }
+
+    function enableCleanSubBox() {
+      document.getElementById('blurEnabled').checked = true;
+      document.getElementById('blurMode').value = 'delogo';
+      updateVideoOverlays();
+      switchRightTabByKey('blur');
+      setLog('Đã bật Xóa Logo Giữ Nét (Delogo). Kéo khung trên video để chỉnh vị trí.');
+    }
+
+    function toggleExpandQueueTable() {
+      const box = document.getElementById('queueSectionBox');
+      if (!box) return;
+      const expanded = box.style.height === '320px';
+      box.style.height = expanded ? '' : '320px';
+    }
+
+    function toggleQueueRowCb(id, checked) {
+      if (checked) selectedQueueJobIds.add(id);
+      else selectedQueueJobIds.delete(id);
+    }
+
+    function toggleSelectAllQueue(checked) {
+      selectedQueueJobIds.clear();
+      document.querySelectorAll('.queue-row-cb').forEach(cb => {
+        cb.checked = !!checked;
+        if (checked && cb.dataset.jobId) selectedQueueJobIds.add(cb.dataset.jobId);
+      });
+    }
+
+    function attachSrtToSelected() {
+      if (!selectedJobId) return alert('Hãy chọn 1 video trong danh sách trước!');
+      document.getElementById('srtFileInput').click();
+    }
+
+    async function deleteSelectedQueueJobs() {
+      const ids = Array.from(selectedQueueJobIds);
+      if (!ids.length) {
+        if (selectedJobId) return deleteJob(selectedJobId);
+        return alert('Hãy tích chọn ít nhất 1 video để xóa!');
+      }
+      if (!confirm(`Xóa ${ids.length} video đã chọn khỏi hàng đợi?`)) return;
+      for (const id of ids) {
+        await fetch('/api/jobs/' + encodeURIComponent(id), { method: 'DELETE' });
+      }
+      selectedQueueJobIds.clear();
+      await refreshJobs(true);
+    }
+
+    function updateTrimBadge() {
+      const badge = document.getElementById('videoTrimBadge');
+      const txt = document.getElementById('videoTrimRangeText');
+      const undoBtn = document.getElementById('btnUndoTrim');
+      if (undoBtn) undoBtn.textContent = `↩ Hoàn tác cắt (${trimHistory.length})`;
+      if (currentTrimStartSec > 0.05 || currentTrimEndSec > 0.05) {
+        if (badge) badge.textContent = 'Đã cắt gọt';
+        if (txt) txt.textContent = `[${currentTrimStartSec.toFixed(1)}s → ${currentTrimEndSec > 0 ? currentTrimEndSec.toFixed(1) + 's' : 'Hết'}]`;
+      } else {
+        if (badge) badge.textContent = 'Video gốc';
+        if (txt) txt.textContent = '';
+      }
+    }
+
+    function trimVideoHead() {
+      const v = document.getElementById('videoPlayer');
+      const t = v ? (v.currentTime || 0) : 0;
+      trimHistory.push({ s: currentTrimStartSec, e: currentTrimEndSec });
+      currentTrimStartSec = Number(t.toFixed(2));
+      updateTrimBadge();
+      setLog(`Đã đặt điểm Gọt đầu tại ${currentTrimStartSec}s.`);
+    }
+
+    function trimVideoTail() {
+      const v = document.getElementById('videoPlayer');
+      const t = v ? (v.currentTime || 0) : 0;
+      if (t <= currentTrimStartSec) return alert('Hãy tua video đến vị trí lớn hơn điểm bắt đầu!');
+      trimHistory.push({ s: currentTrimStartSec, e: currentTrimEndSec });
+      currentTrimEndSec = Number(t.toFixed(2));
+      updateTrimBadge();
+      setLog(`Đã đặt điểm Gọt đuôi tại ${currentTrimEndSec}s.`);
+    }
+
+    function cutVideoSegmentPrompt() {
+      const s = prompt('Nhập khoảng cắt giữ lại (dạng: bắt_đầu-kết_thúc giây, vd: 2.5-58.0):', `${currentTrimStartSec}-${currentTrimEndSec || ''}`);
+      if (!s) return;
+      const parts = s.split('-').map(x => parseFloat(x.trim()));
+      if (!isNaN(parts[0])) {
+        trimHistory.push({ s: currentTrimStartSec, e: currentTrimEndSec });
+        currentTrimStartSec = Math.max(0, parts[0]);
+        if (!isNaN(parts[1]) && parts[1] > currentTrimStartSec) currentTrimEndSec = parts[1];
+        updateTrimBadge();
+      }
+    }
+
+    function toggleGamblingCut() {
+      const btn = document.getElementById('btnCutGambling');
+      const active = btn.dataset.on === '1';
+      btn.dataset.on = active ? '0' : '1';
+      btn.style.background = active ? '' : 'rgba(37,99,235,0.28)';
+      setLog(active ? 'Đã tắt Cắt Cờ Bạc.' : 'Đã bật tự động quét & cắt đoạn quảng cáo cờ bạc.');
+    }
+
+    function suggestVideoCut() {
+      const v = document.getElementById('videoPlayer');
+      const dur = v && isFinite(v.duration) ? v.duration : 0;
+      if (dur > 6) {
+        trimHistory.push({ s: currentTrimStartSec, e: currentTrimEndSec });
+        currentTrimStartSec = 1.0;
+        currentTrimEndSec = Number((dur - 1.5).toFixed(2));
+        updateTrimBadge();
+        setLog(`Gợi ý cắt intro/outro: ${currentTrimStartSec}s → ${currentTrimEndSec}s.`);
+      } else {
+        setLog('Video ngắn hoặc chưa nạp duration — kéo thanh phát để dùng Gọt đầu / Gọt đuôi.');
+      }
+    }
+
+    function undoVideoTrim() {
+      if (!trimHistory.length) {
+        currentTrimStartSec = 0;
+        currentTrimEndSec = 0;
+      } else {
+        const prev = trimHistory.pop();
+        currentTrimStartSec = prev.s;
+        currentTrimEndSec = prev.e;
+      }
+      updateTrimBadge();
+      setLog('Đã hoàn tác thao tác cắt.');
     }
 
     function switchRightTab(name, el) {
@@ -1235,24 +1561,47 @@
       }
     }
 
+    let selectedQueueJobIds = new Set();
+    let trimHistory = [];
+    let currentTrimStartSec = 0;
+    let currentTrimEndSec = 0;
+
     async function renderJobsTable(jobs, autoSelect) {
-      document.getElementById('jobCount').innerText = jobs.length + ' video';
+      document.getElementById('jobCount').innerText = 'Tổng: ' + jobs.length + ' video';
+      const avgProg = jobs.length
+        ? Math.round(jobs.reduce((acc, j) => acc + (j.progress ?? 0), 0) / jobs.length)
+        : 0;
+      const progPill = document.getElementById('queueTotalProgress');
+      if (progPill) progPill.textContent = avgProg + '%';
+
+      const subMode = document.getElementById('subtitleMode')?.value || 'kep_v5';
+      const targetLang = document.getElementById('targetLang')?.value || 'vi';
+      const langLabel = targetLang === 'vi' ? '→ Tiếng Việt' : ('→ ' + targetLang.toUpperCase());
+      const vSel = document.getElementById('voiceId');
+      const vName = vSel && vSel.selectedIndex >= 0 ? vSel.options[vSel.selectedIndex].textContent : 'Mặc định';
+      const vSpeed = document.getElementById('voiceSpeed')?.value || '1.0';
+
       const tbody = document.getElementById('jobsTableBody');
       tbody.innerHTML = '';
       for (const j of jobs) {
         const tr = document.createElement('tr');
         if (j.id === selectedJobId) tr.classList.add('selected');
         tr.onclick = () => selectJob(j.id);
+        const segCount = j.segments ? j.segments.length : 0;
+        const checked = selectedQueueJobIds.has(j.id) ? 'checked' : '';
         tr.innerHTML = `
-          <td>${esc(j.id)}</td>
-          <td>${esc(j.fileName)}</td>
-          <td>${j.segments ? j.segments.length : 0}</td>
-          <td>${j.progress ?? 0}%</td>
-          <td>${esc(j.status)}</td>
-          <td>
-            ${j.outputPath ? `<a href="/api/jobs/${encodeURIComponent(j.id)}/download" onclick="event.stopPropagation()" style="color:#60a5fa">MP4</a> | ` : ''}
-            <a href="/api/jobs/${encodeURIComponent(j.id)}/srt" onclick="event.stopPropagation()" style="color:#fbbf24">SRT</a> |
-            <button type="button" class="btn btn-sm btn-red" style="padding:1px 6px;font-size:10px;" onclick="event.stopPropagation(); deleteJob('${esc(j.id)}')">🗑 Xóa</button>
+          <td onclick="event.stopPropagation()"><input type="checkbox" class="queue-row-cb" data-job-id="${esc(j.id)}" ${checked} onchange="toggleQueueRowCb('${esc(j.id)}', this.checked)" /></td>
+          <td title="${esc(j.fileName)}">${esc(j.fileName)}</td>
+          <td>${esc(subMode)} (${segCount} câu)</td>
+          <td>${esc(langLabel)}</td>
+          <td title="${esc(vName)}">${esc(vName.slice(0, 26))} · ${esc(vSpeed)}x</td>
+          <td><span class="chip" style="padding:2px 7px;">${esc(j.status)} (${j.progress ?? 0}%)</span></td>
+          <td style="white-space:nowrap;">
+            <button type="button" class="btn btn-sm btn-primary" style="padding:2px 6px;font-size:10px;" onclick="event.stopPropagation(); selectJob('${esc(j.id)}')" title="Xem trước">▶</button>
+            <button type="button" class="btn btn-sm btn-green" style="padding:2px 6px;font-size:10px;" onclick="event.stopPropagation(); selectJob('${esc(j.id)}').then(() => runSelectedAuto())" title="Chạy tự động">⚡</button>
+            ${j.outputPath ? `<a class="btn btn-sm" style="padding:2px 6px;font-size:10px;text-decoration:none;" href="/api/jobs/${encodeURIComponent(j.id)}/download" onclick="event.stopPropagation()" title="Tải MP4">📂</a>` : ''}
+            <a class="btn btn-sm" style="padding:2px 6px;font-size:10px;text-decoration:none;color:#fbbf24;" href="/api/jobs/${encodeURIComponent(j.id)}/srt" onclick="event.stopPropagation()" title="Tải SRT">SRT</a>
+            <button type="button" class="btn btn-sm btn-red" style="padding:2px 6px;font-size:10px;" onclick="event.stopPropagation(); deleteJob('${esc(j.id)}')" title="Xóa">🗑</button>
           </td>`;
         tbody.appendChild(tr);
       }
@@ -1494,6 +1843,7 @@
     function populateVoiceDropdowns() {
       const q = (document.getElementById('voiceSearchInput').value || '').toLowerCase().trim();
       const gf = document.getElementById('voiceGenderFilter').value;
+      const lf = (document.getElementById('voiceLangFilter')?.value || '').toLowerCase();
 
       const curMain = document.getElementById('voiceId').value;
       const curMale = document.getElementById('maleVoiceId').value;
@@ -1501,6 +1851,7 @@
 
       const fill = (selId, list, fallback) => {
         const sel = document.getElementById(selId);
+        if (!sel) return;
         const prev = sel.value || fallback;
         sel.innerHTML = '';
         for (const v of list) {
@@ -1510,19 +1861,116 @@
           sel.appendChild(opt);
         }
         if (list.some(v => v.id === prev)) sel.value = prev;
+        else if (list.length) sel.value = list[0].id;
       };
 
       const filtered = voiceCatalog.filter(v => {
         if (gf && v.gender !== gf) return false;
-        if (q && !v.name.toLowerCase().includes(q) && !v.id.toLowerCase().includes(q) && !v.style.toLowerCase().includes(q)) return false;
+        if (lf) {
+          const idLow = (v.id || '').toLowerCase();
+          const nameLow = (v.name || '').toLowerCase();
+          if (lf === 'vi' && !(idLow.startsWith('vi-') || idLow.includes('piper') || nameLow.includes('tiếng việt') || nameLow.includes('review'))) return false;
+          if (lf !== 'vi' && !idLow.startsWith(lf + '-') && !idLow.startsWith(lf + '_')) return false;
+        }
+        if (q && !v.name.toLowerCase().includes(q) && !v.id.toLowerCase().includes(q) && !(v.style || '').toLowerCase().includes(q)) return false;
         return true;
       });
 
       fill('voiceId', filtered.length ? filtered : voiceCatalog, curMain || 'vi-VN-HoaiMyNeural');
       fill('qVoiceId', voiceCatalog, document.getElementById('voiceId').value || 'vi-VN-HoaiMyNeural');
+      fill('aiModalVoiceSelect', voiceCatalog, document.getElementById('voiceId').value || 'vi-VN-HoaiMyNeural');
       fill('maleVoiceId', voiceCatalog.filter(v => v.gender === 'M' || v.id === 'vi-VN-NamMinhNeural'), curMale || 'vi-VN-NamMinhNeural');
       fill('femaleVoiceId', voiceCatalog.filter(v => v.gender === 'F' || v.id === 'vi-VN-HoaiMyNeural'), curFem || 'vi-VN-HoaiMyNeural');
       syncMainVoiceToQuick();
+    }
+
+    function applySubPreset(textColor, outlineColor, bgBox, bgColor) {
+      document.getElementById('subTextColor').value = textColor;
+      document.getElementById('subOutlineColor').value = outlineColor;
+      document.getElementById('subBgBox').checked = !!bgBox;
+      if (bgColor && document.getElementById('subBgColor')) {
+        document.getElementById('subBgColor').value = bgColor;
+      }
+      updateVideoOverlays();
+      setLog('Đã chọn mẫu phụ đề: ' + textColor + (bgBox ? ' (Hộp nền)' : ''));
+    }
+
+    function autoAlignBlurAndSub() {
+      const by = intOr('blurY', 82);
+      const bh = intOr('blurH', 12);
+      document.getElementById('blurEnabled').checked = true;
+      document.getElementById('posY').value = Math.max(45, Math.min(96, Math.round(by + bh / 2)));
+      syncMainSubToQuick();
+      setLog('Đã căn phụ đề đè khít vùng làm mờ Y=' + document.getElementById('posY').value + '%.');
+    }
+
+    function autoDetectSubRegion() {
+      document.getElementById('blurEnabled').checked = true;
+      document.getElementById('blurX').value = 8;
+      document.getElementById('blurY').value = 82;
+      document.getElementById('blurW').value = 84;
+      document.getElementById('blurH').value = 12;
+      updateVideoOverlays();
+      setLog('Đã đặt vùng che phụ đề chuẩn đáy màn hình (X=8%, Y=82%, W=84%, H=12%).');
+    }
+
+    async function studioImportLink() {
+      const url = (document.getElementById('studioLinkInput')?.value || '').trim();
+      if (!url) return alert('Hãy dán URL video (YouTube / Bilibili / Douyin / Hồng Quả / .m3u8)!');
+      switchAppWorkspace('repo');
+      document.getElementById('repoSearchInput').value = url;
+      await searchOrInspectRepo();
+    }
+
+    const AI_TOPIC_PRESETS = {
+      review: { label: '🎬 Review Phim Kịch Tính', voice: 'vi-VN-NamMinhNeural', speed: 1.06, mode: 'single', note: 'Nhịp nhanh dứt khoát, giọng nam trầm rõ chữ.' },
+      vlog: { label: '🍜 Vlog Đời Sống', voice: 'vi-VN-HoaiMyNeural', speed: 1.00, mode: 'single', note: 'Giọng nữ tự nhiên thân thiện, tốc độ vừa phải.' },
+      funny: { label: '😂 Funny / Meme', voice: 'vi-VN-HoaiMyNeural', speed: 1.12, mode: 'single', note: 'Nhịp nhanh bắt trend hài hước.' },
+      news: { label: '📰 Đọc Báo', voice: 'vi-VN-NamMinhNeural', speed: 1.02, mode: 'single', note: 'Phát âm chuẩn mực, đều nhịp.' },
+      ceo: { label: '🎭 Vi Kịch / Tổng Tài', voice: 'vi-VN-HoaiMyNeural', speed: 1.05, mode: 'dual_gender', note: 'Đối thoại Nam & Nữ tự động, hợp vi kịch Trung Quốc.' },
+      ancient: { label: '⚔ Cổ Trang / Tiên Hiệp', voice: 'vi-VN-NamMinhNeural', speed: 0.98, mode: 'dual_gender', note: 'Nhịp trầm hùng, giữ khí chất Hán-Việt.' },
+      horror: { label: '👻 Kinh Dị / Hình Sự', voice: 'vi-VN-NamMinhNeural', speed: 0.94, mode: 'single', note: 'Tốc độ chậm vừa, giọng trầm tạo không khí căng thẳng.' },
+      donghua: { label: '🐉 Hoạt Hình 3D', voice: 'vi-VN-NamMinhNeural', speed: 1.08, mode: 'multi_char', note: 'Phân vai đa nhân vật cho chiến đấu & chiêu thức.' },
+      survival: { label: '🏕 Sinh Tồn / Khám Phá', voice: 'vi-VN-NamMinhNeural', speed: 1.02, mode: 'single', note: 'Giọng kể chuyện mạch lạc, rõ ràng.' }
+    };
+
+    function openAiVoiceModal() {
+      populateVoiceDropdowns();
+      document.getElementById('aiModalSpeed').value = document.getElementById('voiceSpeed').value || 1.0;
+      document.getElementById('aiVoiceModal').style.display = 'flex';
+    }
+
+    function closeAiVoiceModal() {
+      document.getElementById('aiVoiceModal').style.display = 'none';
+    }
+
+    function selectAiTopic(key) {
+      const p = AI_TOPIC_PRESETS[key];
+      if (!p) return;
+      const sel = document.getElementById('aiModalVoiceSelect');
+      if (Array.from(sel.options).some(o => o.value === p.voice)) sel.value = p.voice;
+      document.getElementById('aiModalSpeed').value = p.speed;
+      document.getElementById('aiTopicSuggestBox').innerHTML =
+        `<b>${p.label}</b> · Giọng gợi ý: <code>${p.voice}</code> · Tốc độ: <b>${p.speed}x</b> · Chế độ: <b>${p.mode}</b><br>${p.note}`;
+      document.getElementById('aiVoiceModal').dataset.mode = p.mode;
+    }
+
+    async function previewAiModalVoice() {
+      const vid = document.getElementById('aiModalVoiceSelect').value;
+      const txt = document.getElementById('aiVoiceSampleText').value.trim();
+      await previewVoiceWith(vid, txt);
+    }
+
+    function confirmAiVoiceModal() {
+      const vid = document.getElementById('aiModalVoiceSelect').value;
+      const spd = floatOr('aiModalSpeed', 1.0);
+      const mode = document.getElementById('aiVoiceModal').dataset.mode;
+      if (vid) document.getElementById('voiceId').value = vid;
+      document.getElementById('voiceSpeed').value = spd;
+      if (mode) document.getElementById('dubbingMode').value = mode;
+      syncMainVoiceToQuick();
+      closeAiVoiceModal();
+      setLog(`Đã áp dụng giọng AI gợi ý: ${vid} (${spd}x).`);
     }
 
     function applySubColorPreset(textColor, outlineColor, bgBox) {
@@ -1537,6 +1985,8 @@
       document.getElementById('burnSubtitles').checked = document.getElementById('qBurnSub').checked;
       document.getElementById('fontSize').value = document.getElementById('qFontSize').value;
       document.getElementById('posY').value = document.getElementById('qPosY').value;
+      const yl = document.getElementById('qPosYLabel');
+      if (yl) yl.textContent = document.getElementById('qPosY').value + '%';
       updateVideoOverlays();
     }
 
@@ -1544,6 +1994,8 @@
       document.getElementById('qBurnSub').checked = document.getElementById('burnSubtitles').checked;
       document.getElementById('qFontSize').value = document.getElementById('fontSize').value;
       document.getElementById('qPosY').value = document.getElementById('posY').value;
+      const yl = document.getElementById('qPosYLabel');
+      if (yl) yl.textContent = document.getElementById('posY').value + '%';
       updateVideoOverlays();
     }
 
@@ -1563,6 +2015,8 @@
 
     function onVoiceEngineChange() {
       const eng = document.getElementById('voiceEngine').value;
+      const piperRow = document.getElementById('piperParamsRow');
+      if (piperRow) piperRow.style.display = eng === 'piper' ? 'flex' : 'none';
       const sel = document.getElementById('voiceId');
       if (eng === 'piper') {
         const piperVoice = voiceCatalog.find(v => v.engine === 'piper');
@@ -1639,17 +2093,38 @@
         document.getElementById('bgmVolume').value = s.bgmVolume ?? 20;
         document.getElementById('bgmLoop').checked = s.bgmLoop !== false;
         document.getElementById('outputPreset').value = s.outputPreset || 'original';
+        document.getElementById('outputFps').value = String(s.outputFps ?? 0);
+        document.getElementById('zoomPercent').value = s.zoomPercent ?? 100;
+        document.getElementById('loopVideoIfShort').checked = !!s.loopVideoIfShort;
+        currentTrimStartSec = s.trimStartSec ?? 0;
+        currentTrimEndSec = s.trimEndSec ?? 0;
+        updateTrimBadge();
+        document.getElementById('skipAiTranslate').checked = !!s.skipAiTranslate;
         document.getElementById('burnSubtitles').checked = s.burnSubtitles !== false;
+        document.getElementById('subAnimation').value = s.subAnimation || 'none';
         document.getElementById('fontName').value = s.fontName || 'Arial';
         document.getElementById('fontSize').value = s.fontSize || 52;
+        document.getElementById('subScale').value = s.subScale ?? 100;
         document.getElementById('posY').value = s.posY || 88;
         document.getElementById('subTextColor').value = s.subTextColor || '#ffffff';
         document.getElementById('subOutlineColor').value = s.subOutlineColor || '#000000';
         document.getElementById('subOutlineWidth').value = s.subOutlineWidth ?? 2;
         document.getElementById('subBgBox').checked = !!s.subBgBox;
+        document.getElementById('subBgColor').value = s.subBgColor || '#000000';
+        document.getElementById('subBgOpacity').value = s.subBgOpacity ?? 78;
+        document.getElementById('subGlowEnabled').checked = !!s.subGlowEnabled;
+        document.getElementById('subGlowColor').value = s.subGlowColor || '#38bdf8';
+        document.getElementById('subGlowRadius').value = s.subGlowRadius ?? 25;
+        document.getElementById('subDelaySec').value = s.subDelaySec ?? 0;
+        document.getElementById('autoAlignSubAndBlur').checked = !!s.autoAlignSubAndBlur;
         document.getElementById('voiceoverEnabled').checked = s.voiceoverEnabled !== false;
         document.getElementById('dubbingMode').value = s.dubbingMode || 'single';
+        document.getElementById('smoothGenderPronouns').checked = s.smoothGenderPronouns !== false;
         document.getElementById('voiceEngine').value = s.voiceEngine || 'edge_neural';
+        document.getElementById('piperNoiseScale').value = s.piperNoiseScale ?? 0.67;
+        document.getElementById('piperNoiseW').value = s.piperNoiseW ?? 0.80;
+        const piperRow = document.getElementById('piperParamsRow');
+        if (piperRow) piperRow.style.display = (s.voiceEngine === 'piper') ? 'flex' : 'none';
         document.getElementById('voiceId').value = s.voiceId || 'vi-VN-HoaiMyNeural';
         document.getElementById('maleVoiceId').value = s.maleVoiceId || 'vi-VN-NamMinhNeural';
         document.getElementById('femaleVoiceId').value = s.femaleVoiceId || 'vi-VN-HoaiMyNeural';
@@ -1663,6 +2138,7 @@
         document.getElementById('pronunciationDict').value = s.pronunciationDict || '';
         document.getElementById('blurEnabled').checked = !!s.blurEnabled;
         document.getElementById('blurMode').value = s.blurMode || 'boxblur';
+        document.getElementById('blurStrength').value = s.blurStrength ?? 20;
         document.getElementById('blurX').value = s.blurX ?? 8;
         document.getElementById('blurY').value = s.blurY ?? 82;
         document.getElementById('blurW').value = s.blurW ?? 84;
@@ -1692,6 +2168,8 @@
         document.getElementById('staticTextEnabled').checked = !!s.staticTextEnabled;
         document.getElementById('staticText').value = s.staticText || '';
         document.getElementById('staticTextColor').value = s.staticTextColor || '#ffffff';
+        document.getElementById('staticTextSize').value = s.staticTextSize ?? 34;
+        document.getElementById('staticTextY').value = s.staticTextY ?? 92;
         document.getElementById('watermarkEnabled').checked = !!s.watermarkEnabled;
         document.getElementById('watermarkText').value = s.watermarkText || '';
         document.getElementById('watermarkColor').value = s.watermarkColor || '#ffffff';
@@ -1734,17 +2212,35 @@
         bgmVolume: intOr('bgmVolume', 20),
         bgmLoop: document.getElementById('bgmLoop').checked,
         outputPreset: document.getElementById('outputPreset').value,
+        outputFps: intOr('outputFps', 0),
+        zoomPercent: intOr('zoomPercent', 100),
+        loopVideoIfShort: document.getElementById('loopVideoIfShort').checked,
+        trimStartSec: currentTrimStartSec || 0,
+        trimEndSec: currentTrimEndSec || 0,
+        skipAiTranslate: document.getElementById('skipAiTranslate').checked,
         burnSubtitles: document.getElementById('burnSubtitles').checked,
+        subAnimation: document.getElementById('subAnimation').value,
         fontName: document.getElementById('fontName').value || 'Arial',
         fontSize: intOr('fontSize', 52),
+        subScale: intOr('subScale', 100),
         posY: intOr('posY', 88),
         subTextColor: document.getElementById('subTextColor').value,
         subOutlineColor: document.getElementById('subOutlineColor').value,
         subOutlineWidth: intOr('subOutlineWidth', 2),
         subBgBox: document.getElementById('subBgBox').checked,
+        subBgColor: document.getElementById('subBgColor').value,
+        subBgOpacity: intOr('subBgOpacity', 78),
+        subGlowEnabled: document.getElementById('subGlowEnabled').checked,
+        subGlowColor: document.getElementById('subGlowColor').value,
+        subGlowRadius: intOr('subGlowRadius', 25),
+        subDelaySec: floatOr('subDelaySec', 0),
+        autoAlignSubAndBlur: document.getElementById('autoAlignSubAndBlur').checked,
         voiceoverEnabled: document.getElementById('voiceoverEnabled').checked,
         dubbingMode: document.getElementById('dubbingMode').value,
+        smoothGenderPronouns: document.getElementById('smoothGenderPronouns').checked,
         voiceEngine: document.getElementById('voiceEngine').value,
+        piperNoiseScale: floatOr('piperNoiseScale', 0.67),
+        piperNoiseW: floatOr('piperNoiseW', 0.80),
         voiceId: document.getElementById('voiceId').value,
         maleVoiceId: document.getElementById('maleVoiceId').value,
         femaleVoiceId: document.getElementById('femaleVoiceId').value,
@@ -1759,6 +2255,7 @@
         roleVoiceMap: currentRoleVoiceMap,
         blurEnabled: document.getElementById('blurEnabled').checked,
         blurMode: document.getElementById('blurMode').value,
+        blurStrength: intOr('blurStrength', 20),
         blurX: intOr('blurX', 8),
         blurY: intOr('blurY', 82),
         blurW: intOr('blurW', 84),
@@ -1788,6 +2285,8 @@
         staticTextEnabled: document.getElementById('staticTextEnabled').checked,
         staticText: document.getElementById('staticText').value,
         staticTextColor: document.getElementById('staticTextColor').value,
+        staticTextSize: intOr('staticTextSize', 34),
+        staticTextY: intOr('staticTextY', 92),
         watermarkEnabled: document.getElementById('watermarkEnabled').checked,
         watermarkText: document.getElementById('watermarkText').value,
         watermarkColor: document.getElementById('watermarkColor').value,
@@ -2275,6 +2774,17 @@
       const blurEl = document.getElementById('blurBoxOverlay');
       const qBlurBtn = document.getElementById('qBlurToggleBtn');
       const qAntiBtn = document.getElementById('qAntiCopyBtn');
+      const qStatusBtn = document.getElementById('qStatusPillBtn');
+      if (qStatusBtn) {
+        const presetTxt = document.getElementById('outputPreset')?.value === 'portrait_9_16' ? 'Dọc 9:16'
+          : (document.getElementById('outputPreset')?.value === '2k' ? '2K QHD'
+          : (document.getElementById('outputPreset')?.value === '4k' ? '4K UHD' : 'Full HD 1080p'));
+        const fpsVal = intOr('outputFps', 0);
+        const fpsTxt = fpsVal > 0 ? (fpsVal + 'fps') : 'FPS gốc';
+        const volTxt = document.getElementById('muteOriginal')?.checked ? 'Tắt' : (intOr('originalVolume', 20) + '%');
+        const blurTxt = document.getElementById('blurEnabled')?.checked ? ' · Che mờ (1)' : '';
+        qStatusBtn.textContent = `🖥 ${presetTxt} · ${fpsTxt} · Âm gốc ${volTxt}${blurTxt}`;
+      }
 
       const flip = document.getElementById('flipHorizontal').checked;
       const rot = floatOr('rotateDeg', 0);

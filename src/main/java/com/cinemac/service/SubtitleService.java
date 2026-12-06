@@ -281,7 +281,22 @@ public class SubtitleService {
             JsonNode root = mapper.readTree(out);
             return root.path("streams").isArray() && root.path("streams").size() > 0;
         } catch (Exception e) {
-            return false;
+            try {
+                ProcessBuilder pb = new ProcessBuilder(props.getFfmpegPath(), "-i", videoPath.toString());
+                pb.redirectErrorStream(true);
+                Process p = pb.start();
+                String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                p.waitFor();
+                String needle = switch (streamType) {
+                    case "a" -> "Audio:";
+                    case "v" -> "Video:";
+                    case "s" -> "Subtitle:";
+                    default -> "Stream #";
+                };
+                return out.contains(needle);
+            } catch (Exception ignored) {
+                return false;
+            }
         }
     }
 

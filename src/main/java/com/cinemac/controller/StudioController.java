@@ -997,6 +997,18 @@ public class StudioController {
                         msg -> emit(job, msg, 25));
                 job.setSegments(extracted);
             }
+            if (settings.isSkipAiTranslate()) {
+                for (SubtitleSegment seg : job.getSegments()) {
+                    if (seg.getTranslated() == null || seg.getTranslated().isBlank()) {
+                        seg.setTranslated(seg.getChu());
+                    }
+                    seg.setTranslatedOk(true);
+                }
+                translationService.saveCheckpoint(job.getId(), job.getSegments());
+                job.setStatus("Giữ nguyên phụ đề gốc (" + job.getSegments().size() + " câu · Offline)");
+                emit(job, "Bỏ qua dịch AI — giữ nguyên phụ đề gốc!", 65);
+                return true;
+            }
             emit(job, "Đã có " + job.getSegments().size() + " câu. Đang dịch qua " + settings.getAiProvider() + "...", 40);
             translationService.translateSegments(job.getSegments(), settings, job.getFileName(), msg -> emit(job, msg, 55));
             translationService.saveCheckpoint(job.getId(), job.getSegments());

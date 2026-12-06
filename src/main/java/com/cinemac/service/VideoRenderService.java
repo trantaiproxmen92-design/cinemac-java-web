@@ -48,13 +48,43 @@ public class VideoRenderService {
 
         Path tempDir = Paths.get(props.getDataDir(), "tam", jobId);
         Files.createDirectories(tempDir);
-        String srtContent = subtitleService.toSrt(segments != null ? segments : List.of(), true, false);
+        List<SubtitleSegment> renderSegs = segments != null ? segments : List.of();
+        if (Math.abs(settings.getSubDelaySec()) >= 0.01 && !renderSegs.isEmpty()) {
+            double shift = settings.getSubDelaySec();
+            List<SubtitleSegment> shifted = new ArrayList<>(renderSegs.size());
+            for (SubtitleSegment s : renderSegs) {
+                SubtitleSegment copy = new SubtitleSegment(
+                        s.getIndex(),
+                        Math.max(0.0, s.getBd() + shift),
+                        Math.max(0.1, s.getKt() + shift),
+                        s.getChu()
+                );
+                copy.setTranslated(s.getTranslated());
+                copy.setRole(s.getRole());
+                copy.setGender(s.getGender());
+                shifted.add(copy);
+            }
+            renderSegs = shifted;
+        }
+        String srtContent = subtitleService.toSrt(renderSegs, true, false);
         Path srtFile = tempDir.resolve("translated.srt");
         Files.writeString(srtFile, srtContent, StandardCharsets.UTF_8);
 
         List<String> cmd = new ArrayList<>();
         cmd.add(props.getFfmpegPath());
         cmd.add("-y");
+        if (settings.isLoopVideoIfShort() && voiceoverTrack != null && Files.exists(voiceoverTrack)) {
+            cmd.add("-stream_loop");
+            cmd.add("-1");
+        }
+        if (settings.getTrimStartSec() > 0.05) {
+            cmd.add("-ss");
+            cmd.add(String.format(Locale.ROOT, "%.2f", settings.getTrimStartSec()));
+        }
+        if (settings.getTrimEndSec() > settings.getTrimStartSec() + 0.2) {
+            cmd.add("-to");
+            cmd.add(String.format(Locale.ROOT, "%.2f", settings.getTrimEndSec()));
+        }
         cmd.add("-i");
         cmd.add(inputVideo.toString());
 
@@ -112,6 +142,12 @@ public class VideoRenderService {
         if (settings.isFlipHorizontal()) {
             vFilters.add("hflip");
         }
+        if (settings.getZoomPercent() > 100) {
+            double z = Math.max(1.0, Math.min(1.5, settings.getZoomPercent() / 100.0));
+            vFilters.add(String.format(Locale.ROOT,
+                    "scale=trunc(iw*%.3f/2)*2:trunc(ih*%.3f/2)*2:flags=lanczos,crop=trunc(iw/%.3f/2)*2:trunc(ih/%.3f/2)*2",
+                    z, z, z, z));
+        }
         if (Math.abs(settings.getRotateDeg()) >= 0.05) {
             double rad = Math.toRadians(Math.max(-5.0, Math.min(5.0, settings.getRotateDeg())));
             vFilters.add(String.format(Locale.ROOT, "rotate=%.5f:fillcolor=black", rad));
@@ -142,6 +178,8 @@ public class VideoRenderService {
             vFilters.add("unsharp=5:5:0.8:5:5:0.0");
         } else if ("vintage".equals(ce)) {
             vFilters.add("colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131");
+        } else if ("soft_blur".equals(ce)) {
+            vFilters.add("gblur=sigma=0.65");
         }
 
         if (settings.isBlurEnabled()) {
@@ -165,11 +203,12 @@ public class VideoRenderService {
                 int y = Math.max(0, Math.min(99, settings.getBlurY()));
                 int w = Math.max(1, Math.min(100 - x, settings.getBlurW()));
                 int h = Math.max(1, Math.min(100 - y, settings.getBlurH()));
+                int rad = Math.max(4, Math.min(50, settings.getBlurStrength()));
                 String blurExpr = String.format(Locale.ROOT,
                         "split[main][tmp];[tmp]crop=iw*%d/100:ih*%d/100:iw*%d/100:ih*%d/100,"
-                                + "boxblur=lr='max(1,min(10,floor(min(w,h)/2)-1))':lp=2:cr='max(1,min(10,floor(min(cw,ch)/2)-1))':cp=2[blurred];"
+                                + "boxblur=lr='max(1,min(%d,floor(min(w,h)/2)-1))':lp=2:cr='max(1,min(%d,floor(min(cw,ch)/2)-1))':cp=2[blurred];"
                                 + "[main][blurred]overlay=W*%d/100:H*%d/100",
-                        w, h, x, y, x, y);
+                        w, h, x, y, rad, rad, x, y);
                 vFilters.add(blurExpr);
             }
         }
@@ -179,12 +218,21 @@ public class VideoRenderService {
         if ("1080p".equals(preset)) {
             vFilters.add("scale=-2:1080");
             if (dims != null && dims[1] > 0) effWidth = (int) Math.round(dims[0] * (1080.0 / dims[1]));
+        } else if ("2k".equals(preset)) {
+            vFilters.add("scale=-2:1440");
+            if (dims != null && dims[1] > 0) effWidth = (int) Math.round(dims[0] * (1440.0 / dims[1]));
+        } else if ("4k".equals(preset)) {
+            vFilters.add("scale=-2:2160");
+            if (dims != null && dims[1] > 0) effWidth = (int) Math.round(dims[0] * (2160.0 / dims[1]));
         } else if ("720p".equals(preset)) {
             vFilters.add("scale=-2:720");
             if (dims != null && dims[1] > 0) effWidth = (int) Math.round(dims[0] * (720.0 / dims[1]));
         } else if ("portrait_9_16".equals(preset)) {
             vFilters.add("scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2");
             effWidth = 1080;
+        }
+        if (settings.getOutputFps() > 0) {
+            vFilters.add("fps=" + Math.max(15, Math.min(120, settings.getOutputFps())));
         }
 
         StringBuilder filterComplex = new StringBuilder();
@@ -223,8 +271,11 @@ public class VideoRenderService {
         if (settings.isStaticTextEnabled() && settings.getStaticText() != null && !settings.getStaticText().isBlank()) {
             String txt = escapeDrawtext(settings.getStaticText().trim());
             String col = normalizeCssHex(settings.getStaticTextColor(), "#FFFFFF");
-            vPost.add("drawtext=" + fontArg + "text='" + txt + "':fontcolor=" + col
-                    + ":fontsize=24:borderw=2:bordercolor=black@0.8:x='(w-tw)/2':y='h*0.04'");
+            int stSize = Math.max(12, Math.min(80, settings.getStaticTextSize()));
+            int stY = Math.max(2, Math.min(96, settings.getStaticTextY()));
+            vPost.add(String.format(Locale.ROOT,
+                    "drawtext=%stext='%s':fontcolor=%s:fontsize=%d:borderw=2:bordercolor=black@0.8:x='(w-tw)/2':y='h*%d/100'",
+                    fontArg, txt, col, stSize, stY));
         }
 
         if (settings.isWatermarkEnabled() && settings.getWatermarkText() != null && !settings.getWatermarkText().isBlank()) {
@@ -254,15 +305,23 @@ public class VideoRenderService {
             int posY = Math.max(10, Math.min(98, settings.getPosY()));
             int marginV = Math.max(8, (int) Math.round((100 - posY) * 2.8));
 
+            int scaledPx = (int) Math.round(settings.getFontSize() * (Math.max(50, Math.min(200, settings.getSubScale())) / 100.0));
             StringBuilder style = new StringBuilder();
             style.append("FontName=").append(safeFont)
-                 .append(",FontSize=").append(Math.max(16, settings.getFontSize() / 2))
+                 .append(",FontSize=").append(Math.max(12, scaledPx / 2))
                  .append(",PrimaryColour=").append(primaryAss)
                  .append(",OutlineColour=").append(outlineAss)
                  .append(",Outline=").append(outlineW)
                  .append(",MarginV=").append(marginV);
+            if (settings.isSubGlowEnabled()) {
+                style.append(",Shadow=").append(Math.max(1, Math.min(6, settings.getSubGlowRadius() / 12)));
+            }
             if (settings.isSubBgBox()) {
-                style.append(",BorderStyle=3,BackColour=&H80000000&");
+                String bgHex = normalizeCssHex(settings.getSubBgColor(), "#000000").substring(1);
+                int alphaByte = (int) Math.round(255 * (1.0 - Math.max(10, Math.min(100, settings.getSubBgOpacity())) / 100.0));
+                String assBg = String.format(Locale.ROOT, "&H%02X%s%s%s&",
+                        alphaByte, bgHex.substring(4, 6), bgHex.substring(2, 4), bgHex.substring(0, 2));
+                style.append(",BorderStyle=3,BackColour=").append(assBg);
             }
             vPost.add("subtitles='" + escapedSrt + "':force_style='" + style + "'");
         }
@@ -448,6 +507,19 @@ public class VideoRenderService {
                 return Double.parseDouble(out.lines().findFirst().orElse("0").trim());
             }
         } catch (Exception ignored) {}
+        try {
+            ProcessBuilder pb = new ProcessBuilder(props.getFfmpegPath(), "-i", videoPath.toString());
+            pb.redirectErrorStream(true);
+            Process p = pb.start();
+            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            p.waitFor();
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("Duration:\\s*(\\d+):(\\d+):(\\d+(?:\\.\\d+)?)").matcher(out);
+            if (m.find()) {
+                return Integer.parseInt(m.group(1)) * 3600.0
+                        + Integer.parseInt(m.group(2)) * 60.0
+                        + Double.parseDouble(m.group(3));
+            }
+        } catch (Exception ignored) {}
         return 0.0;
     }
 
@@ -515,6 +587,17 @@ public class VideoRenderService {
             }
             return new int[]{w, h};
         } catch (Exception e) {
+            try {
+                ProcessBuilder pb = new ProcessBuilder(props.getFfmpegPath(), "-i", videoPath.toString());
+                pb.redirectErrorStream(true);
+                Process p = pb.start();
+                String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                p.waitFor();
+                java.util.regex.Matcher m = java.util.regex.Pattern.compile("Video:.*?(\\d{3,5})x(\\d{3,5})").matcher(out);
+                if (m.find()) {
+                    return new int[]{Integer.parseInt(m.group(1)), Integer.parseInt(m.group(2))};
+                }
+            } catch (Exception ignored) {}
             return null;
         }
     }
@@ -529,11 +612,20 @@ public class VideoRenderService {
             pb.redirectErrorStream(true);
             Process p = pb.start();
             String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            if (p.waitFor() != 0) return false;
+            if (p.waitFor() != 0) throw new IllegalStateException("ffprobe failed");
             JsonNode root = mapper.readTree(out);
             return root.path("streams").isArray() && root.path("streams").size() > 0;
         } catch (Exception e) {
-            return false;
+            try {
+                ProcessBuilder pb = new ProcessBuilder(props.getFfmpegPath(), "-i", videoPath.toString());
+                pb.redirectErrorStream(true);
+                Process p = pb.start();
+                String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                p.waitFor();
+                return out.contains("Audio:");
+            } catch (Exception ignored) {
+                return false;
+            }
         }
     }
 }

@@ -12,8 +12,8 @@ spring:
 
 cinemac:
   data-dir: ./du_lieu
-  ffmpeg-path: D:/Project/PhuongAIStudio/resources/vendor/ffmpeg/ffmpeg.exe
-  ffprobe-path: D:/Project/PhuongAIStudio/resources/vendor/ffprobe/bin/win32/x64/ffprobe.exe
+  ffmpeg-path: ./du_lieu/tools/ffmpeg.exe
+  ffprobe-path: ./du_lieu/tools/ffprobe.exe
   browser-path: C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe
   whisper-model-dir: ./du_lieu/models
   whisper-model-base-url: https://huggingface.co/ggerganov/whisper.cpp/resolve/main

@@ -2,6 +2,11 @@ package com.cinemac.config;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.List;
+
 @ConfigurationProperties(prefix = "cinemac")
 public class CineMacProperties {
     private String dataDir = "./du_lieu";
@@ -19,9 +24,31 @@ public class CineMacProperties {
 
     public String getDataDir() { return dataDir; }
     public void setDataDir(String dataDir) { this.dataDir = dataDir; }
-    public String getFfmpegPath() { return ffmpegPath; }
+    public String getFfmpegPath() {
+        if (ffmpegPath != null && !ffmpegPath.isBlank()) {
+            Path p = Paths.get(ffmpegPath.trim());
+            if (Files.isRegularFile(p)) return p.toString();
+        }
+        for (String c : List.of(
+                "./du_lieu/tools/ffmpeg.exe")) {
+            if (Files.isRegularFile(Paths.get(c))) return c;
+        }
+        return (ffmpegPath != null && !ffmpegPath.isBlank()) ? ffmpegPath : "ffmpeg";
+    }
     public void setFfmpegPath(String ffmpegPath) { this.ffmpegPath = ffmpegPath; }
-    public String getFfprobePath() { return ffprobePath; }
+    public String getFfprobePath() {
+        if (ffprobePath != null && !ffprobePath.isBlank()) {
+            Path p = Paths.get(ffprobePath.trim());
+            if (Files.isRegularFile(p)) return p.toString();
+        }
+        Path ffParent = Paths.get(getFfmpegPath()).toAbsolutePath().normalize().getParent();
+        if (ffParent != null) {
+            Path sib = ffParent.resolve("ffprobe.exe");
+            if (Files.isRegularFile(sib)) return sib.toString();
+        }
+        if (Files.isRegularFile(Paths.get("./du_lieu/tools/ffprobe.exe"))) return "./du_lieu/tools/ffprobe.exe";
+        return (ffprobePath != null && !ffprobePath.isBlank()) ? ffprobePath : "ffprobe";
+    }
     public void setFfprobePath(String ffprobePath) { this.ffprobePath = ffprobePath; }
     public String getBrowserPath() { return browserPath; }
     public void setBrowserPath(String browserPath) { this.browserPath = browserPath; }

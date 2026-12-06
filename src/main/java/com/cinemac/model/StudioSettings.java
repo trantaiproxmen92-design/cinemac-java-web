@@ -22,6 +22,7 @@ public class StudioSettings {
     private int timeoutSec = 180;
     private String roleTagMode = "clean"; // clean | gender | multi_char
     private boolean keepRoleTagInSrt = false;
+    private boolean skipAiTranslate = false;
 
     // Source & output video settings
     private String subtitleMode = "kep_v5"; // kep_v5 | auto | whisper_jni | rapid_ocr | srt_only | srt_translated
@@ -40,21 +41,36 @@ public class StudioSettings {
 
     // Subtitle burn-in, styling & video post-processing
     private boolean burnSubtitles = true;
+    private String subAnimation = "none"; // none | pop | fade | slide | karaoke
     private String fontName = "Arial";
     private int fontSize = 52;
+    private int subScale = 100;
     private int posY = 88;
     private String subTextColor = "#FFFFFF";
     private String subOutlineColor = "#000000";
     private int subOutlineWidth = 2;
     private boolean subBgBox = false;
+    private String subBgColor = "#000000";
+    private int subBgOpacity = 78;
+    private boolean subGlowEnabled = false;
+    private String subGlowColor = "#38bdf8";
+    private int subGlowRadius = 25;
+    private double subDelaySec = 0.0;
+    private boolean autoAlignSubAndBlur = false;
     private boolean blurEnabled = false;
     private String blurMode = "boxblur"; // boxblur | delogo
+    private int blurStrength = 20;
     private int blurX = 8;
     private int blurY = 82;
     private int blurW = 84;
     private int blurH = 12;
     private boolean flipHorizontal = false;
-    private String outputPreset = "original"; // original | 1080p | 720p | portrait_9_16
+    private String outputPreset = "original"; // original | 1080p | 2k | 4k | 720p | portrait_9_16
+    private int outputFps = 0; // 0 = original, 24, 25, 30, 60
+    private int zoomPercent = 100; // 100..150
+    private boolean loopVideoIfShort = false;
+    private double trimStartSec = 0.0;
+    private double trimEndSec = 0.0;
 
     // AI vocal separation, GPU & BGM mixing
     private boolean vocalRemoveEnabled = false;
@@ -93,6 +109,8 @@ public class StudioSettings {
     private boolean staticTextEnabled = false;
     private String staticText = "";
     private String staticTextColor = "#FFFFFF";
+    private int staticTextSize = 34;
+    private int staticTextY = 92;
     private boolean watermarkEnabled = false;
     private String watermarkText = "";
     private String watermarkColor = "#FFFFFF";
@@ -112,6 +130,9 @@ public class StudioSettings {
     private double silenceGapSec = 0.15;
     private int ttsThreads = 2;
     private boolean loudnormEnabled = true;
+    private boolean smoothGenderPronouns = true;
+    private double piperNoiseScale = 0.67;
+    private double piperNoiseW = 0.80;
     private String pronunciationDict = "";
     private Map<String, String> roleVoiceMap = new LinkedHashMap<>();
 
@@ -311,4 +332,47 @@ public class StudioSettings {
     public void setWatermarkColor(String watermarkColor) { this.watermarkColor = watermarkColor; }
     public String getWatermarkMode() { return watermarkMode; }
     public void setWatermarkMode(String watermarkMode) { this.watermarkMode = watermarkMode; }
+
+    public boolean isSkipAiTranslate() { return skipAiTranslate; }
+    public void setSkipAiTranslate(boolean skipAiTranslate) { this.skipAiTranslate = skipAiTranslate; }
+    public String getSubAnimation() { return subAnimation; }
+    public void setSubAnimation(String subAnimation) { this.subAnimation = subAnimation; }
+    public int getSubScale() { return subScale; }
+    public void setSubScale(int subScale) { this.subScale = subScale; }
+    public String getSubBgColor() { return subBgColor; }
+    public void setSubBgColor(String subBgColor) { this.subBgColor = subBgColor; }
+    public int getSubBgOpacity() { return subBgOpacity; }
+    public void setSubBgOpacity(int subBgOpacity) { this.subBgOpacity = subBgOpacity; }
+    public boolean isSubGlowEnabled() { return subGlowEnabled; }
+    public void setSubGlowEnabled(boolean subGlowEnabled) { this.subGlowEnabled = subGlowEnabled; }
+    public String getSubGlowColor() { return subGlowColor; }
+    public void setSubGlowColor(String subGlowColor) { this.subGlowColor = subGlowColor; }
+    public int getSubGlowRadius() { return subGlowRadius; }
+    public void setSubGlowRadius(int subGlowRadius) { this.subGlowRadius = subGlowRadius; }
+    public double getSubDelaySec() { return subDelaySec; }
+    public void setSubDelaySec(double subDelaySec) { this.subDelaySec = subDelaySec; }
+    public boolean isAutoAlignSubAndBlur() { return autoAlignSubAndBlur; }
+    public void setAutoAlignSubAndBlur(boolean autoAlignSubAndBlur) { this.autoAlignSubAndBlur = autoAlignSubAndBlur; }
+    public int getBlurStrength() { return blurStrength; }
+    public void setBlurStrength(int blurStrength) { this.blurStrength = blurStrength; }
+    public int getOutputFps() { return outputFps; }
+    public void setOutputFps(int outputFps) { this.outputFps = outputFps; }
+    public int getZoomPercent() { return zoomPercent; }
+    public void setZoomPercent(int zoomPercent) { this.zoomPercent = zoomPercent; }
+    public boolean isLoopVideoIfShort() { return loopVideoIfShort; }
+    public void setLoopVideoIfShort(boolean loopVideoIfShort) { this.loopVideoIfShort = loopVideoIfShort; }
+    public double getTrimStartSec() { return trimStartSec; }
+    public void setTrimStartSec(double trimStartSec) { this.trimStartSec = trimStartSec; }
+    public double getTrimEndSec() { return trimEndSec; }
+    public void setTrimEndSec(double trimEndSec) { this.trimEndSec = trimEndSec; }
+    public int getStaticTextSize() { return staticTextSize; }
+    public void setStaticTextSize(int staticTextSize) { this.staticTextSize = staticTextSize; }
+    public int getStaticTextY() { return staticTextY; }
+    public void setStaticTextY(int staticTextY) { this.staticTextY = staticTextY; }
+    public boolean isSmoothGenderPronouns() { return smoothGenderPronouns; }
+    public void setSmoothGenderPronouns(boolean smoothGenderPronouns) { this.smoothGenderPronouns = smoothGenderPronouns; }
+    public double getPiperNoiseScale() { return piperNoiseScale; }
+    public void setPiperNoiseScale(double piperNoiseScale) { this.piperNoiseScale = piperNoiseScale; }
+    public double getPiperNoiseW() { return piperNoiseW; }
+    public void setPiperNoiseW(double piperNoiseW) { this.piperNoiseW = piperNoiseW; }
 }

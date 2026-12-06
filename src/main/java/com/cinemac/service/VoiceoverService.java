@@ -384,6 +384,19 @@ public class VoiceoverService {
                 return Double.parseDouble(out.lines().findFirst().orElse("0").trim());
             }
         } catch (Exception ignored) {}
+        try {
+            ProcessBuilder pb = new ProcessBuilder(props.getFfmpegPath(), "-i", audioFile.toString());
+            pb.redirectErrorStream(true);
+            Process p = pb.start();
+            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            p.waitFor();
+            Matcher m = Pattern.compile("Duration:\\s*(\\d+):(\\d+):(\\d+(?:\\.\\d+)?)").matcher(out);
+            if (m.find()) {
+                return Integer.parseInt(m.group(1)) * 3600.0
+                        + Integer.parseInt(m.group(2)) * 60.0
+                        + Double.parseDouble(m.group(3));
+            }
+        } catch (Exception ignored) {}
         return 0.0;
     }
 

@@ -1888,7 +1888,6 @@ public class MovieRepoService {
         if (props.getFfmpegPath() != null && !props.getFfmpegPath().isBlank()) {
             candidates.add(props.getFfmpegPath().trim());
         }
-        candidates.add("D:/Project/GUI KHACH - CineMac AI Studio v2.9.7/GUI KHACH - CineMac AI Studio v2.9.7/bin/ffmpeg.exe");
         candidates.add("./du_lieu/tools/ffmpeg.exe");
         candidates.add("ffmpeg");
         for (String c : candidates) {
@@ -1934,7 +1933,6 @@ public class MovieRepoService {
         }
         candidates.add(Paths.get(props.getDataDir(), "tools", "yt-dlp.exe").toString());
         candidates.add("./du_lieu/tools/yt-dlp.exe");
-        candidates.add("D:/Project/vieneu-java17-standalone/tools/yt-dlp.exe");
         for (String c : candidates) {
             try {
                 Path p = Paths.get(c).toAbsolutePath().normalize();
